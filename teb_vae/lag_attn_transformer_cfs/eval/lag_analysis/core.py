@@ -302,9 +302,51 @@ def clamp(model, mode, qbar):
                 bias.copy_(saved[1])
 
 
+def reward_steps_of(task) -> int:
+    r"""Return the post-onset reward window reach in decimated steps.
+
+    Reads ``event_weight_reach_steps`` from the task's hyperparameters when set and positive,
+    falling back to :data:`REWARD_STEPS` ($15$ steps $= 60\,\text{s}$).
+
+    Args:
+        task: Rebuilt Lightning task carrying ``hparams``.
+
+    Returns:
+        Positive integer reach in decimated steps.
+    """
+    raw = getattr(task, "hparams", {}).get("event_weight_reach_steps")
+    return int(raw) if raw is not None and int(raw) > 0 else REWARD_STEPS
+
+
+def has_objective_reward_window(task) -> bool:
+    r"""Return whether the checkpoint's training objective weighted a post-onset reward window.
+
+    Args:
+        task: Rebuilt Lightning task carrying ``hparams``.
+
+    Returns:
+        ``True`` when ``event_weight_floor`` is configured (not ``None``).
+    """
+    return getattr(task, "hparams", {}).get("event_weight_floor") is not None
+
+
 def detect(task, batch):
-    """The contraction detector of the model's objective on each row: (reward (B, T) bool, list of event
-    dicts in raw samples). It reads the raw UA where the FHR weight and the UA mask are valid."""
+    r"""Run the model's contraction detector on each segment of a batch.
+
+    Reads raw ``up`` under ``weight`` ANDed with ``up_valid`` (strictly, matching
+    :mod:`teb_vae.lag_attn_cfs.eval.collect` so two checkpoints evaluated on the same shards share
+    one contraction population regardless of their training ``event_weight_ua_valid``). Marks the
+    post-onset evaluation window $o \le t \le o + \mathrm{REWARD\_STEPS}$ on the causal step grid
+    $o = \lceil i / D \rceil$.
+
+    Args:
+        task: Rebuilt task exposing ``orig_model`` and ``_event_detector``.
+        batch: Collated batch carrying ``up``, ``weight``, and optionally ``up_valid``.
+
+    Returns:
+        Tuple ``(reward, events)`` where ``reward`` is a ``(B, T)`` boolean tensor and ``events``
+        is a list of per-row detector output dicts in raw-sample indices.
+    """
     from teb_vae.lag_attn_rws import event_weight as EW
 
     dec = int(task.orig_model.geometry.decimation)
@@ -365,7 +407,9 @@ class Ctx:
             weight = model.scored_weight(weight)
         valid = (weight >= VALID_THRESHOLD).to(feats.dtype)
         future = valid[:, 1:].unfold(1, model.horizon, 1)[:, sl]                      # steps t + 1 + tau
-        step_valid = valid[:, sl, None] * future                                      # (B, A, H)
+        cov_floor = float(getattr(model, "coverage_floor", 0.0))
+        cov_ok = (future.mean(-1) >= cov_floor).to(feats.dtype) if cov_floor > 0.0 else torch.ones_like(valid[:, sl])
+        step_valid = valid[:, sl, None] * future * cov_ok[..., None]                  # (B, A, H)
         like = model.forecast_likelihood_kwargs()
         cm = like.get("cell_mask")
         cells = step_valid[..., None] * (1.0 if cm is None else cm)
@@ -465,14 +509,30 @@ class Ctx:
         return kept.any(-1)[:, self.E["sl"]].expand(self.B, -1)
 
     def clean(self, km, rm, delta=0):
-        r"""(B, A) clean anchors: all L keys valid, none removed, all warm in UA time, and the UA anchor
-        $t - \delta$ of a shift $\delta$ inside the segment."""
+        r"""Return the ``(B, A)`` clean-anchor mask for shift $\delta$.
+
+        An anchor $t$ is clean when all $L$ keys are valid, none is removed, every key's source
+        receptive field lies past both the source warm-up and ``lag_floor``, and the shifted UA
+        anchor $t - \delta$ stays inside $[0, T)$.
+
+        Args:
+            km: Quality key mask ``(B, T, L)`` or ``None``.
+            rm: Running-gap removal mask ``(B, T, L)`` or ``None``.
+            delta: Integer shift $\delta$ in steps (positive delays UA).
+
+        Returns:
+            Boolean tensor of shape ``(B, A)``.
+        """
         E, model = self.E, self.run["model"]
         combined = getattr(model, "_combined_source_steps", None)
         waits = combined() if callable(combined) else getattr(model, "source_warmup_steps", None)
-        warm = max(waits or (0,)) + model.lag_attn.L - 1
+        T = int(E["feats"].shape[1])
+        reach_fn = getattr(model, "_source_kv_reach", None)
+        reach = int(reach_fn(T)) if callable(reach_fn) else 1
+        base_floor = max(max(waits or (0,)), int(getattr(model, "lag_floor", 0)))
+        warm = base_floor + (reach - 1) + model.lag_attn.L - 1
         src = torch.arange(E["a0"], E["a0"] + E["A"], device=self.run["device"]) - delta
-        ok = ((src >= warm) & (src < E["feats"].shape[1]))[None]
+        ok = ((src >= warm) & (src < T))[None]
         if km is not None:
             ok = ok & km[:, E["sl"]].all(-1)
         if rm is not None:
@@ -554,11 +614,26 @@ class Ctx:
         return self.memo(("base", k), build)
 
     def gain(self, P, sel=None, mean=False):
-        """Forecast gain of an arm = log score(full) - log score(base) per valid scored cell, averaged
-        over the K shared noise samples (`mean=True`: at the latent means).
+        r"""Compute the expected log-score forecast gain of an arm per valid scored cell.
 
-        Returns the per-anchor gain (B, A) in nats per cell (NaN without a valid cell or outside `sel`)
-        and the per-cell gains (B, A, H, C). With `sel` (B, A) only those anchors are decoded.
+        Computes the Monte Carlo average of log-densities under shared latent noise $\epsilon^{(k)}$,
+
+        $$g_t = \frac{1}{K N_t} \sum_{k=1}^{K} \sum_{(\tau, c) \in \mathcal{V}_t}
+          \bigl[\log p(y_{t,\tau,c} \mid z_{\mathrm{full}}^{(k)})
+              - \log p(y_{t,\tau,c} \mid z_{\mathrm{base}}^{(k)})\bigr],$$
+
+        or at the latent means when ``mean=True``. Note that this is the expected log-likelihood
+        gap $\mathbb{E}[\log p]$ per cell (matching the ELBO reconstruction term), rather than the
+        $\operatorname{logsumexp}$ marginal $\log\mathbb{E}[p]$ per anchor used by ``eval/run.py``.
+
+        Args:
+            P: Posterior dict returned by :meth:`arm` or :attr:`matched`.
+            sel: Optional ``(B, A)`` boolean anchor subset to decode.
+            mean: If ``True``, decode both branches at their latent means instead of $K$ draws.
+
+        Returns:
+            Tuple ``(per_anchor_gain, per_cell_gain)`` with shapes ``(B, A)`` (``NaN`` outside
+            ``sel`` or where $N_t = 0$) and ``(B, A, H, C)``.
         """
         E, model = self.E, self.run["model"]
         full = sel is None

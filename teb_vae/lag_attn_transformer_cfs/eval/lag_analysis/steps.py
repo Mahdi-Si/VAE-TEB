@@ -216,15 +216,25 @@ def step_heads(ctx, acc):
             off = torch.tensor([(subset >> m) & 1 for m in range(M)], dtype=torch.bool, device=dev).repeat_interleave(dims)
             G.append(ctx.gain({"mu": torch.where(off, E["mu_p"], P["mu"]), "lv": P["lv"]}, sel, mean=True)[0])
         acc.mean(f"ho_{nm}", p, torch.stack(G, -1), sel)
-    # R08: lags removed for every head through the removal mask (gate recomputed)
-    if own["rm"] is not None:
-        lagi = torch.arange(own["rm"].shape[-1], device=dev)
+    # R08: lags removed for every head through the removal mask (gate recomputed). Works even on
+    # checkpoints trained without `source_running_gap_keys='remove'` or `source_quality_mask=True`
+    # by constructing a zero removal mask and a full lag key mask where needed.
+    model = ctx.run["model"]
+    T_len = int(E["feats"].shape[1])
+    L = int(model.lag_attn.L)
+    if L > L0 + 1:
+        lagi = torch.arange(L, device=dev)
+        lag_mask = model.build_lag_mask(T_len, dev).bool()[None].expand(ctx.B, -1, -1)
+        own_km = lag_mask if own["km"] is None else own["km"]
+        own_rm = torch.zeros((ctx.B, T_len, L), dtype=torch.bool, device=dev) if own["rm"] is None else own["rm"]
+        d_km = lag_mask if D["km"] is None else D["km"]
+        d_rm = torch.zeros((ctx.B, T_len, L), dtype=torch.bool, device=dev) if D["rm"] is None else D["rm"]
         rws = rw & ak & okc
-        Ps = ctx.arm(own, rm=own["rm"] | (lagi > L0))            # long lags removed, own mask
+        Ps = ctx.arm(own, km=own_km, rm=own_rm | (lagi > L0))      # long lags removed, own mask
         acc.mean("long_loss", p, ctx.gm[0] - ctx.gain(Ps, rws)[0], rws)
         acc.mean("g_rw", p, ctx.gm[0], rws)
-        cut = D["rm"] | (lagi <= L0)                             # short lags removed, joint mask
-        sgc = ctx.gain(ctx.arm(own, D["km"], cut), sel)[0] - ctx.gain(ctx.arm(ctx.ua("A"), D["km"], cut), sel)[0]
+        cut = d_rm | (lagi <= L0)                                  # short lags removed, joint mask
+        sgc = ctx.gain(ctx.arm(own, d_km, cut), sel)[0] - ctx.gain(ctx.arm(ctx.ua("A"), d_km, cut), sel)[0]
         sg = D["gJ"][0] - D["gX"][0]
         acc.mean("short_loss", p, sg - sgc, sel)
         acc.mean("sg", p, sg, sel)

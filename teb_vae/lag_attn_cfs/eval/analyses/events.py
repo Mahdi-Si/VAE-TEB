@@ -426,6 +426,13 @@ def build_detection_figure(
 # =============================================================================
 # The figure
 # =============================================================================
+#: Human-readable panel titles for the conditioned readouts.
+CONDITIONED_TITLES: Dict[str, str] = {
+    "pred_gap_mc_nats": "Forecast gain (MC marginalised)",
+    "source_conditioned_kl_raw": "Source-conditioned KL $K_t$",
+}
+
+
 def build_conditioned_figure(per_recording: pd.DataFrame, *, window_s: Optional[float] = None) -> Any:
     """Draw the event-versus-control comparison per readout, split by clinical class.
 
@@ -465,7 +472,7 @@ def build_conditioned_figure(per_recording: pd.DataFrame, *, window_s: Optional[
             }
         figures.violin_panel(
             axis, {f"{name} (n={values[name].size})": values[name] for name in values} or {"all": np.zeros(0)},
-            title=metric,
+            title=CONDITIONED_TITLES.get(metric, metric),
             ylabel="event minus control (nats)",
             colors={f"{name} (n={values[name].size})": colour
                     for name, colour in figures.group_colors(list(values)).items()},

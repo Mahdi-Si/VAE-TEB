@@ -139,6 +139,21 @@ ESTIMATOR_LABELS: Dict[str, str] = {
     "pred_gap_train_path_nats": "training path (parity)",
 }
 
+#: Compact display labels for figure titles, axes, and violin tick marks.
+ESTIMATOR_SHORT_LABELS: Dict[str, str] = {
+    "pred_gap_mc_nats": "MC marginalised",
+    "pred_gap_mean_nats": "Mean-decoded",
+    "pred_gap_train_path_nats": "Training path",
+}
+
+#: Compact display labels for percentage readouts on figure axes and violin ticks.
+PERCENT_SHORT_LABELS: Dict[str, str] = {
+    "pred_gap_rmse_pct": "RMSE reduction",
+    "pred_gap_mse_pct": "MSE reduction",
+    "pred_gap_mc_likelihood_pct": "MC density\ngain",
+    "pred_gap_mean_likelihood_pct": "Mean-decoded\ngain",
+}
+
 #: One colour per estimator, kept across every panel that draws more than one of them so a
 #: reader who has learned the colour on the histograms reads the violins and the scatters
 #: without the legend. Off the cohort palette on purpose: an estimator is not a cohort.
@@ -680,9 +695,11 @@ def _draw_agreement_panel(
     y = finite_column(per_guid, columns[y_estimator])
     both = np.isfinite(x) & np.isfinite(y)
     title = "Estimator agreement"
+    x_label = ESTIMATOR_SHORT_LABELS.get(x_estimator, x_estimator)
+    y_label = ESTIMATOR_SHORT_LABELS.get(y_estimator, y_estimator)
     # Named before the empty test, so two empty panels still say which pair each one is.
-    ax.set_xlabel(f"{x_estimator} (nats per anchor)")
-    ax.set_ylabel(f"{y_estimator} (nats per anchor)")
+    ax.set_xlabel(f"{x_label} (nats/anchor)")
+    ax.set_ylabel(f"{y_label} (nats/anchor)")
     if not both.any():
         ax.text(
             0.5, 0.5, figures.EMPTY_NOTE, transform=ax.transAxes,
@@ -759,7 +776,7 @@ def build_distribution_figure(
         figures.histogram_panel(
             axis,
             finite_column(per_guid, column),
-            title=name,
+            title=ESTIMATOR_SHORT_LABELS.get(name, name),
             xlabel="nats per anchor",
             color=ESTIMATOR_COLORS.get(name, figures.COLOR_BLUE),
             reference=0.0,
@@ -767,12 +784,20 @@ def build_distribution_figure(
         )
         _shade_mean_interval(axis, row)
 
+    violin_values = {
+        ESTIMATOR_SHORT_LABELS.get(name, name): finite_column(per_guid, column)
+        for name, column, _ in PRED_GAP_COLUMNS
+    }
+    violin_colors = {
+        ESTIMATOR_SHORT_LABELS.get(name, name): ESTIMATOR_COLORS.get(name, figures.COLOR_BLUE)
+        for name, _, _ in PRED_GAP_COLUMNS
+    }
     figures.violin_panel(
         figure.add_subplot(grid[1, 0:4]),
-        {name: finite_column(per_guid, column) for name, column, _ in PRED_GAP_COLUMNS},
-        title="pred_gap by estimator",
+        violin_values,
+        title="Forecast gain by estimator",
         ylabel="nats per anchor",
-        colors=ESTIMATOR_COLORS,
+        colors=violin_colors,
         reference=0.0,
         reference_label="no improvement",
     )
@@ -814,7 +839,7 @@ def build_percent_figure(
     figures.histogram_panel(
         axis,
         finite_column(per_guid, HEADLINE_PERCENT),
-        title=HEADLINE_PERCENT,
+        title=PERCENT_SHORT_LABELS.get(HEADLINE_PERCENT, HEADLINE_PERCENT),
         xlabel="error removed (%)",
         reference=0.0,
         reference_label="no improvement",
@@ -823,7 +848,10 @@ def build_percent_figure(
 
     figures.violin_panel(
         axes[0, 1],
-        {name: finite_column(per_guid, name) for name in ERROR_SPACE_PERCENTS},
+        {
+            PERCENT_SHORT_LABELS.get(name, name): finite_column(per_guid, name)
+            for name in ERROR_SPACE_PERCENTS
+        },
         title="Error space",
         ylabel="error removed (%)",
         reference=0.0,
@@ -835,12 +863,19 @@ def build_percent_figure(
     # likelihood-space percentages share the panel: same expression, two estimators.
     figures.violin_panel(
         axes[0, 2],
-        {name: finite_column(per_guid, name) for name in LIKELIHOOD_SPACE_PERCENTS},
+        {
+            PERCENT_SHORT_LABELS.get(name, name): finite_column(per_guid, name)
+            for name in LIKELIHOOD_SPACE_PERCENTS
+        },
         title="Likelihood space",
         ylabel="extra density (%)",
         colors={
-            LIKELIHOOD_SPACE_PERCENT: ESTIMATOR_COLORS["pred_gap_mc_nats"],
-            MEAN_LIKELIHOOD_SPACE_PERCENT: ESTIMATOR_COLORS["pred_gap_mean_nats"],
+            PERCENT_SHORT_LABELS.get(LIKELIHOOD_SPACE_PERCENT, LIKELIHOOD_SPACE_PERCENT): (
+                ESTIMATOR_COLORS["pred_gap_mc_nats"]
+            ),
+            PERCENT_SHORT_LABELS.get(
+                MEAN_LIKELIHOOD_SPACE_PERCENT, MEAN_LIKELIHOOD_SPACE_PERCENT
+            ): ESTIMATOR_COLORS["pred_gap_mean_nats"],
         },
         reference=0.0,
         reference_label="no improvement",

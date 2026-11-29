@@ -301,7 +301,14 @@ def main(argv=None):
         # The objective's settings that tell two checkpoints apart, from the model kwargs or else the task's hparams.
         "task_settings": {k: mk[k] if k in mk else task.hparams.get(k) for k in (
             "base_decode", "forecast_ar_residual", "forecast_ar_max", "decoder_logvar_clamp", "coverage_floor", "event_weight_floor",
-            "event_weight_ua_valid", "source_valid_tolerance_s", "target_quality_mask", "freeze_target_path", "lambda_full_wrong")},
+            "event_weight_reach_steps", "event_weight_ua_valid", "event_weight_ua_tolerance_s", "source_valid_tolerance_s",
+            "target_quality_mask", "freeze_target_path", "lambda_full_wrong")},
+        "reward_window": {
+            "eval_steps": core.REWARD_STEPS,
+            "eval_seconds": core.REWARD_STEPS * core.STEP_S,
+            "objective_active": core.has_objective_reward_window(task),
+            "objective_reach_steps": core.reward_steps_of(task) if core.has_objective_reward_window(task) else None,
+        },
         "stats_sha256": sha256(args.stats), "code_version": code_version(),
         "git_commit": commit,
         "versions": {"python": platform.python_version(), "torch": torch.__version__, "numpy": np.__version__, "platform": platform.platform()},

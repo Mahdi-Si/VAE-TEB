@@ -218,7 +218,7 @@ def build_spectrum_figure(
             positions, values, width=0.8,
             color=[figures.COLOR_BLUE if value > float(threshold) else figures.COLOR_LIGHT_GRAY
                    for value in values],
-            edgecolor="white", linewidth=figures.HISTOGRAM_EDGE_WIDTH,
+            edgecolor=figures.COLOR_BLACK, linewidth=figures.HISTOGRAM_EDGE_WIDTH,
         )
         axis.axhline(
             float(threshold), color=figures.COLOR_BLACK, linestyle="--", linewidth=figures.LINE_THIN,

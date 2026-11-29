@@ -411,6 +411,21 @@ def build_profile_figure(
         xlabel=figures.COEFFICIENT_LAG_AXIS_LABEL,
         ylabel="attention weight",
     )
+    # Give the three profiles distinct line styles so overlapping untruncated curves stay legible.
+    _profile_styles = {
+        "raw": ("-", 1.45, 2.2),
+        "support-corrected": ("--", 1.25, 2.4),
+        "untruncated": (":", 1.35, 2.6),
+    }
+    for line in axis.get_lines():
+        spec = _profile_styles.get(line.get_label())
+        if spec is not None:
+            ls, lw, zo = spec
+            line.set_linestyle(ls)
+            line.set_linewidth(lw)
+            line.set_zorder(zo)
+    if axis.get_legend() is not None:
+        axis.legend(loc="upper right", ncol=min(len(axis.get_lines()), 3), frameon=False)
     _shade_truncated(axis, seconds, truncation)
 
     heads = sorted(set(per_head["head"].tolist())) if len(per_head) else []

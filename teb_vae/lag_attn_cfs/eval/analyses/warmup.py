@@ -415,6 +415,18 @@ def write_budget_figures(config: Dict[str, Any], directory: Any) -> Dict[str, An
     }
 
 
+#: Compact display labels for the tertile and warmth violin ticks.
+_TERTILE_LABELS: Dict[str, str] = {
+    "pred_gap_warm_lo": "Fastest third\n(short warm-up)",
+    "pred_gap_warm_mid": "Middle third",
+    "pred_gap_warm_hi": "Slowest third\n(long warm-up)",
+}
+_WARMTH_LABELS: Dict[str, str] = {
+    "source_lag_warmth_frac_st": "Scattering\nwarmth",
+    "source_lag_warmth_frac_ph": "Phase-harmonic\nwarmth",
+}
+
+
 def build_tertile_figure(
     per_guid: pd.DataFrame, rows: Sequence[Dict[str, Any]]
 ) -> Any:
@@ -442,8 +454,8 @@ def build_tertile_figure(
     )
     figures.violin_panel(
         axes[0, 0],
-        {name: finite_column(per_guid, name) for name in TERTILE_COLUMNS},
-        title="Gap by warm-up tertile",
+        {_TERTILE_LABELS.get(name, name): finite_column(per_guid, name) for name in TERTILE_COLUMNS},
+        title="Forecast gain by warm-up tertile",
         ylabel="nats per anchor",
         reference=0.0,
         reference_label="no improvement",
@@ -451,8 +463,8 @@ def build_tertile_figure(
     if warmth:
         figures.violin_panel(
             axes[0, 1],
-            {name: finite_column(per_guid, name) for name in warmth},
-            title="Warm-lag attention",
+            {_WARMTH_LABELS.get(name, name): finite_column(per_guid, name) for name in warmth},
+            title="Warm-lag attention share",
             ylabel="fraction of attention mass",
         )
     return figure

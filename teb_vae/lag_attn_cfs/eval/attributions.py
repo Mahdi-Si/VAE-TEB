@@ -2296,7 +2296,8 @@ def build_block_figure(blocks: pd.DataFrame, *, caveat: str) -> Any:
         part = subset[subset["block"].astype(str) == block].set_index("label")
         share = np.asarray([float(part["share_mean"].get(name, np.nan)) for name in labels_in_order])
         share = np.where(np.isfinite(share), share, 0.0)
-        ax.barh(y, share, left=left, color=colours[block], label=block.replace("_", " "), height=0.7)
+        ax.barh(y, share, left=left, color=colours[block], label=block.replace("_", " "), height=0.7,
+                edgecolor=figures.COLOR_BLACK, linewidth=figures.HISTOGRAM_EDGE_WIDTH)
         left += share
     ax.set_yticks(y)
     ax.set_yticklabels(labels_in_order, fontsize=figures.FONT_TINY)
@@ -2305,7 +2306,7 @@ def build_block_figure(blocks: pd.DataFrame, *, caveat: str) -> Any:
     ax.set_xlabel("Share of |attribution|")
     ax.set_title("Share by input block", fontsize=figures.FONT_SMALL)
     ax.legend(fontsize=figures.FONT_TINY, loc="lower right", ncol=2)
-    figures.style_axes(ax)
+    figures.style_axes(ax, grid="x")
     ax = axes[0, 1]
     width = 0.8 / len(BLOCKS)
     drawn: List[np.ndarray] = []
@@ -2313,7 +2314,9 @@ def build_block_figure(blocks: pd.DataFrame, *, caveat: str) -> Any:
         part = subset[subset["block"].astype(str) == block].set_index("label")
         values = np.asarray([float(part["signed_mean"].get(name, np.nan)) for name in labels_in_order])
         drawn.append(values)
-        ax.barh(y + (offset - (len(BLOCKS) - 1) / 2) * width, values, height=width, color=colours[block], label=block.replace("_", " "))
+        ax.barh(y + (offset - (len(BLOCKS) - 1) / 2) * width, values, height=width, color=colours[block],
+                label=block.replace("_", " "), edgecolor=figures.COLOR_BLACK,
+                linewidth=figures.HISTOGRAM_EDGE_WIDTH)
     ax.set_yticks(y)
     ax.set_yticklabels(labels_in_order, fontsize=figures.FONT_TINY)
     ax.invert_yaxis()
@@ -2321,7 +2324,7 @@ def build_block_figure(blocks: pd.DataFrame, *, caveat: str) -> Any:
     symlog_axis(ax, *drawn, axis="x")
     ax.set_xlabel("signed attribution (symlog)")
     ax.set_title("Signed block sums", fontsize=figures.FONT_SMALL)
-    figures.style_axes(ax)
+    figures.style_axes(ax, grid="x")
     figures.caveat_note(figure, caveat)
     return figure
 
@@ -2377,7 +2380,8 @@ def build_horizon_figure(
             column = rows[f"{stream}_abs_total"].to_numpy(dtype=np.float64)
             heights.append(float(_per_recording_mean(column[:, None], guids, keep)[0]) if keep.any() else np.nan)
         bars.append(np.asarray(heights))
-        ax.bar(x + (offset - 0.5) * 0.38, heights, width=0.38, color=colour, label=stream.capitalize())
+        ax.bar(x + (offset - 0.5) * 0.38, heights, width=0.38, color=colour, label=stream.capitalize(),
+               edgecolor=figures.COLOR_BLACK, linewidth=figures.HISTOGRAM_EDGE_WIDTH)
     scores = []
     for name in names:
         keep = (readout == READOUT_NLL_HORIZON) & (baseline == BASELINE_SOURCE_NULL) & (tag == f"h{int(horizons[name])}")
@@ -2681,7 +2685,8 @@ def build_channel_figure(
             width = int(signed.size)
             colours, legend = _band_colour_of_channels(width, channel_groups.get(stream, {}))
             x = np.arange(width)
-            ax.bar(x, signed, width=0.85, color=colours, linewidth=0, label="Signed")
+            ax.bar(x, signed, width=0.85, color=colours,
+                   edgecolor=figures.COLOR_BLACK, linewidth=0.25, label="Signed")
             if unsigned_name in vectors:
                 unsigned = _per_recording_mean(vectors[unsigned_name].astype(np.float64), guids, keep)
                 ax.plot(x, unsigned, color=figures.COLOR_BLACK, linewidth=figures.LINE_THIN, label="Unsigned")
@@ -2896,7 +2901,8 @@ def build_checks_figure(rows: pd.DataFrame, *, tolerance: float, caveat: str) ->
             values = [float(np.nanmax(rows.loc[rows["readout"].astype(str) == readout, name])) for readout in readouts]
             largest = max([largest, *values])
             positions = y + (offset - 0.5) * 0.38
-            ax.barh(positions, values, height=0.38, color=colour, label=label)
+            ax.barh(positions, values, height=0.38, color=colour, label=label,
+                    edgecolor=figures.COLOR_BLACK, linewidth=figures.HISTOGRAM_EDGE_WIDTH)
             for position, value in zip(positions, values):
                 ax.annotate(f"{value:.2g}", (value, position), textcoords="offset points", xytext=(3, 0),
                             va="center", fontsize=figures.FONT_TINY)
@@ -2908,7 +2914,7 @@ def build_checks_figure(rows: pd.DataFrame, *, tolerance: float, caveat: str) ->
         ax.set_title("Structural checks", fontsize=figures.FONT_SMALL)
         ax.set_xlabel("|attribution|, readout units")
         ax.legend(fontsize=figures.FONT_TINY, loc="lower right")
-        figures.style_axes(ax)
+        figures.style_axes(ax, grid="x")
     else:
         _empty(ax, "Structural checks")
     return figure
@@ -3044,7 +3050,8 @@ def build_band_figure(
             for offset, (stream, colour) in enumerate(((STREAM_TARGET, figures.COLOR_BLUE), (STREAM_SOURCE, figures.COLOR_ORANGE))):
                 part = subset[subset["stream"].astype(str) == stream].set_index("band")
                 heights = [float(part["attribution_mean"].get(name, np.nan)) for name in names]
-                ax.bar(x + (offset - 0.5) * width, heights, width=width, color=colour, label=stream.capitalize())
+                ax.bar(x + (offset - 0.5) * width, heights, width=width, color=colour, label=stream.capitalize(),
+                       edgecolor=figures.COLOR_BLACK, linewidth=figures.HISTOGRAM_EDGE_WIDTH)
             if "spectral_skill_pred_gap_nats" in subset.columns and subset["spectral_skill_pred_gap_nats"].notna().any():
                 twin = ax.twinx()
                 part = subset[subset["stream"].astype(str) == STREAM_TARGET].set_index("band")
@@ -3092,7 +3099,8 @@ def build_band_figure(
             for offset, (column, sign, label, colour) in enumerate(present):
                 values = sign * np.asarray([float(indexed[column].get(name, np.nan)) for name in names])
                 drawn.append(values)
-                ax.bar(x + (offset - (len(present) - 1) / 2) * width, values, width=width, color=colour, label=label)
+                ax.bar(x + (offset - (len(present) - 1) / 2) * width, values, width=width, color=colour, label=label,
+                       edgecolor=figures.COLOR_BLACK, linewidth=figures.HISTOGRAM_EDGE_WIDTH)
             ax.set_xticks(x)
             ax.set_xticklabels(names, fontsize=figures.FONT_TINY)
             ax.axhline(0.0, color=figures.COLOR_GRAY, linewidth=figures.LINE_HAIRLINE)
@@ -3149,7 +3157,8 @@ def build_layer_figure(
             if cell.layer_axis == "head":
                 ax.bar(x + (index - (len(readouts) - 1) / 2) * 0.8 / len(readouts), values,
                        width=0.8 / len(readouts), label=READOUT_SHORT.get(readout, readout),
-                       color=READOUT_COLOURS.get(readout, figures.COLOR_GRAY))
+                       color=READOUT_COLOURS.get(readout, figures.COLOR_GRAY),
+                       edgecolor=figures.COLOR_BLACK, linewidth=figures.HISTOGRAM_EDGE_WIDTH)
             else:
                 ax.plot(x, values, linewidth=figures.LINE_REGULAR, label=READOUT_SHORT.get(readout, readout),
                         color=READOUT_COLOURS.get(readout, figures.COLOR_GRAY))
@@ -3218,7 +3227,8 @@ def build_null_figure(null: pd.DataFrame, *, caveat: str) -> Any:
         indexed = subset.set_index(labels.CLASS_COLUMN)
         for offset, (column, label) in enumerate(columns):
             ax.bar(x + (offset - (len(columns) - 1) / 2) * width,
-                   [float(indexed[column].get(name, np.nan)) for name in classes], width=width, label=label)
+                   [float(indexed[column].get(name, np.nan)) for name in classes], width=width, label=label,
+                   edgecolor=figures.COLOR_BLACK, linewidth=figures.HISTOGRAM_EDGE_WIDTH)
         ax.set_xticks(x)
         ax.set_xticklabels([f"{name} (n={int(indexed['n_recordings'].get(name, 0))})" for name in classes],
                            fontsize=figures.FONT_TINY)

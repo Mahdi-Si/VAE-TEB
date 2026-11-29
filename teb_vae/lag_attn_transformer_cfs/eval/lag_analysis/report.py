@@ -137,15 +137,22 @@ def pooled(v, W, H):
     return out[:, 0] if one else out
 
 
-def wmedian(v, W):
-    r"""Weighted median of the finite values v (n,) under each row of weights W (draws, n).
+def wquantile(v, W, q):
+    r"""Weighted quantile $q \in (0, 1)$ of finite values ``v`` under each weight row ``W``.
 
-    With cumulative weights $c_j$ of the sorted values and total $c_n$, the median is the midpoint
-    $\frac{1}{2}(v_{(j_-)} + v_{(j_+)})$ of the first order statistic with $c_j \ge c_n / 2$ and the first
-    with $c_j > c_n / 2$, so equal weights on an even count give $\frac{1}{2}(v_{(n/2)} + v_{(n/2+1)})$.
+    With cumulative weights $c_j$ of the sorted values and total $c_n$, returns the midpoint
+    $\frac{1}{2}(v_{(j_-)} + v_{(j_+)})$ of the first order statistic with $c_j \ge q\,c_n$ and
+    the first with $c_j > q\,c_n$. For $q = 0.5$ and equal weights on an even count this yields
+    $\frac{1}{2}(v_{(n/2)} + v_{(n/2+1)})$.
+
+    Args:
+        v: 1-D array of per-recording values of length $n$.
+        W: 2-D bootstrap weight matrix of shape ``(draws, n)``.
+        q: Target quantile probability in $(0, 1)$.
 
     Returns:
-        (draws,) medians; NaN for a row without positive weight, or everywhere when no value is finite.
+        1-D array of shape ``(draws,)``; ``NaN`` for draws without positive weight or when no
+        value in ``v`` is finite.
     """
     ok = np.isfinite(v)
     v, W = v[ok], W[:, ok]
@@ -153,43 +160,103 @@ def wmedian(v, W):
         return np.full(len(W), np.nan)
     o = np.argsort(v)
     vs, c = v[o], np.cumsum(W[:, o], 1)
-    half = c[:, -1:] / 2
-    mid = 0.5 * (vs[(c >= half).argmax(1)] + vs[(c > half).argmax(1)])
+    thresh = q * c[:, -1:]
+    hi_mask = c > thresh
+    j_lo = (c >= thresh).argmax(1)
+    j_hi = np.where(hi_mask.any(1), hi_mask.argmax(1), len(vs) - 1)
+    mid = 0.5 * (vs[j_lo] + vs[j_hi])
     return np.where(c[:, -1] > 0, mid, np.nan)
 
 
-def parabolic_peak(Y, x):
-    """Y (draws, bins) -> location and height of the 3-point parabolic peak around the maximum.
+def wmedian(v, W):
+    r"""Weighted median of the finite values ``v`` ``(n,)`` under each row of weights ``W`` ``(draws, n)``.
 
-    The vertex offset is applied only where the parabola opens downwards and both neighbours are
-    finite; otherwise the maximum bin itself is returned. A row whose maximum bin is not finite (for
-    example a row without a finite entry) gives (NaN, NaN).
+    Args:
+        v: 1-D array of per-recording values of length $n$.
+        W: 2-D bootstrap weight matrix of shape ``(draws, n)``.
+
+    Returns:
+        1-D array of shape ``(draws,)`` medians; ``NaN`` where no finite value has positive weight.
+    """
+    return wquantile(v, W, 0.5)
+
+
+def parabolic_peak(Y, x):
+    r"""Locate the 3-point parabolic peak around the finite maximum of each row of ``Y``.
+
+    When the maximum lies at an interior bin ($1 \le i \le N - 2$), both neighbours are finite,
+    and the 3-point parabola opens downwards ($y_0 - 2 y_1 + y_2 < 0$), the sub-bin vertex offset
+    and vertex height are returned. When the maximum lies at an edge bin ($i = 0$ or $i = N - 1$)
+    or the interior parabola is not concave, the maximum bin itself $(x_i, y_i)$ is returned
+    without clipping inward. Rows with no finite entry return ``(NaN, NaN)``.
+
+    Args:
+        Y: Array of curves with shape ``(draws, bins)`` (or 1-D ``(bins,)``).
+        x: 1-D bin coordinates of length ``bins``.
+
+    Returns:
+        Tuple ``(location, height)``, each of shape ``(draws,)``.
     """
     Y = np.atleast_2d(np.asarray(Y, float))
-    i = np.clip(np.argmax(np.where(np.isfinite(Y), Y, -np.inf), 1), 1, Y.shape[1] - 2)
+    x = np.asarray(x, float)
+    n_bins = Y.shape[1]
+    has_any = np.isfinite(Y).any(1)
+    i_raw = np.argmax(np.where(np.isfinite(Y), Y, -np.inf), 1)
     r = np.arange(len(Y))
-    y0, y1, y2 = Y[r, i - 1], Y[r, i], Y[r, i + 1]
-    den = y0 - 2 * y1 + y2
-    fit = (den < 0) & np.isfinite(y0) & np.isfinite(y2)
+    y_raw = Y[r, i_raw]
+    if n_bins < 3:
+        return np.where(has_any, x[i_raw], np.nan), np.where(has_any, y_raw, np.nan)
+    interior = (i_raw >= 1) & (i_raw <= n_bins - 2)
+    i_in = np.clip(i_raw, 1, n_bins - 2)
+    y0, y1, y2 = Y[r, i_in - 1], Y[r, i_in], Y[r, i_in + 1]
+    den = y0 - 2.0 * y1 + y2
+    fit = interior & (den < 0) & np.isfinite(y0) & np.isfinite(y1) & np.isfinite(y2)
     with np.errstate(invalid="ignore", divide="ignore"):
-        d = np.where(fit, np.clip(0.5 * (y0 - y2) / np.where(fit, den, -1.0), -1, 1), 0.0)
-        height = np.where(fit, y1 - 0.25 * (y0 - y2) * d, y1)
-    found = np.isfinite(y1)
-    return np.where(found, x[i] + d * (x[1] - x[0]), np.nan), np.where(found, height, np.nan)
+        d = np.where(fit, np.clip(0.5 * (y0 - y2) / np.where(fit, den, -1.0), -1.0, 1.0), 0.0)
+        p_loc = x[i_in] + d * (x[1] - x[0])
+        p_height = y1 - 0.25 * (y0 - y2) * d
+    loc = np.where(fit, p_loc, x[i_raw])
+    height = np.where(fit, p_height, y_raw)
+    return np.where(has_any, loc, np.nan), np.where(has_any, height, np.nan)
 
 
 def w50(Y, xs):
-    """First crossing of 0.5 by the line through (0, 1) and (xs, Y) per draw; the last x if never
-    crossed; NaN for a draw without a finite share."""
-    empty = ~np.isfinite(np.asarray(Y, float)).any(1)
-    Y = np.column_stack([np.ones(len(Y)), Y])
-    xs = np.r_[0.0, xs]
-    out, done = np.full(len(Y), xs[-1]), np.zeros(len(Y), bool)
+    r"""First crossing of $0.5$ along the piecewise-linear curve through $(0, 1)$ and ``(xs, Y)``.
+
+    Skips ``NaN`` interior points by interpolating from the previous finite point, treats exact
+    $y = 0.5$ as crossed, caps non-crossing curves at ``xs[-1]``, and returns ``NaN`` for draws
+    with no finite share.
+
+    Args:
+        Y: Array of retained-gain shares with shape ``(draws, n_shifts)``.
+        xs: 1-D positive shift magnitudes of length ``n_shifts``.
+
+    Returns:
+        1-D array of shape ``(draws,)`` crossing locations in the units of ``xs``.
+    """
+    Y_in = np.asarray(Y, float)
+    empty = ~np.isfinite(Y_in).any(1)
+    Y = np.column_stack([np.ones(len(Y_in)), Y_in])
+    xs = np.r_[0.0, np.asarray(xs, float)]
+    out = np.full(len(Y), xs[-1], dtype=float)
+    done = np.zeros(len(Y), bool)
+    prev_x = np.zeros(len(Y), dtype=float)
+    prev_y = np.ones(len(Y), dtype=float)
     for k in range(1, Y.shape[1]):
+        yk = Y[:, k]
+        fin = np.isfinite(yk)
         with np.errstate(invalid="ignore", divide="ignore"):
-            t = xs[k - 1] + (Y[:, k - 1] - 0.5) / (Y[:, k - 1] - Y[:, k]) * (xs[k] - xs[k - 1])
-        hit = ~done & (Y[:, k] < 0.5)
-        out[hit], done = t[hit], done | hit
+            span = prev_y - yk
+            t = np.where(
+                np.abs(span) > 1e-12,
+                prev_x + (prev_y - 0.5) / np.where(np.abs(span) > 1e-12, span, 1.0) * (xs[k] - prev_x),
+                xs[k],
+            )
+        hit = ~done & fin & (yk <= 0.5)
+        out = np.where(hit, t, out)
+        done = done | hit
+        prev_x = np.where(fin, xs[k], prev_x)
+        prev_y = np.where(fin, yk, prev_y)
     out[empty] = np.nan
     return out
 
@@ -234,8 +301,23 @@ class View:
     def pool(self, v):
         return pooled(v, self.W, self.H)
 
-    def ratio(self, a, b):
-        return self.pool(a) / self.pool(b)
+    def ratio(self, a, b, positive_den=False):
+        r"""Ratio of pooled means $\bar{a} / \bar{b}$ per bootstrap draw.
+
+        Args:
+            a: Numerator per-GUID array.
+            b: Denominator per-GUID array.
+            positive_den: If ``True``, mask draws where $\bar{b} \le 0$ to ``NaN`` so a
+                non-positive baseline gain cannot invert the sign of a retained share.
+
+        Returns:
+            1-D or 2-D array of ratios per bootstrap draw.
+        """
+        num, den = self.pool(a), self.pool(b)
+        if positive_den:
+            den = np.where(den > 0.0, den, np.nan)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            return num / den
 
     def median(self, v):
         parts = [wmedian(np.where(self.H[:, k] > 0, v, np.nan), self.W) for k in range(self.H.shape[1])]
@@ -340,7 +422,10 @@ def stats_shift(d, R, C):
     xs = sec[pos]
 
     def tuning(v, tag=""):
-        F = v.pool(v["f_num" + tag]) / v.pool(v["f_den" + tag])[:, None]
+        den = v.pool(v["f_den" + tag])
+        den = np.where(den > 0.0, den, np.nan)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            F = v.pool(v["f_num" + tag]) / den[:, None]
         pair = 0.5 * (F[:, pos] + F[:, neg])
         return F, pair, w50(pair, xs), 0.5 * (w50(F[:, pos], xs) - w50(F[:, neg], xs))
 
@@ -373,7 +458,8 @@ def stats_shift(d, R, C):
                       "a pure tracker would show; sums over clean anchors and the shifts of 8, 16 and 32 s in both directions.")
     if cls is not None:
         for c in CLASSES:
-            v = View(d, cls == c).keep(np.isfinite(d["f_den"][cls == c]))
+            cm = cls == c
+            v = View(d, cm).keep(np.isfinite(d["f_den"][cm]) & np.isfinite(d["f_num"][cm]).all(1))
             _, _, W, d0 = tuning(v)
             R.put(f"shift.W50.{c}", c, W, v.n, "s", f"W50 in {c} recordings.")
             R.put(f"shift.delta0.{c}", c, d0, v.n, "s", f"Tuning centre in {c} recordings.")
@@ -394,7 +480,7 @@ def stats_heads(d, R, C):
             for t in tag:
                 R.put(f"heads.kl_share_{t}", b, v.median(share[:, h]), nfin(share[:, h]), "share",
                       f"KL of head {h} / total KL per recording (anchors with at least one key); median over recordings.")
-                R.put(f"heads.shapley_{t}", b, v.ratio(phi[:, h], full), nfin(phi[:, h], full), "share",
+                R.put(f"heads.shapley_{t}", b, v.ratio(phi[:, h], full, positive_den=True), nfin(phi[:, h], full), "share",
                       f"Share of the specific gain carried by head {h}: exact Shapley value over the {2 ** M} head subsets "
                       "(a head is off when its posterior dimensions are set to the prior's; gate kept). "
                       "Differs from the study: gain at the latent means, not K samples.")
@@ -402,18 +488,18 @@ def stats_heads(d, R, C):
                   f"Expected lag of head {h} on clean anchors (all keys valid and warm).")
             R.put(f"heads.short_mass_h{h}", b, v.pool(v["m_short"][:, h]), nfin(v["m_short"][:, h]), "share",
                   f"Attention mass of head {h} on lags 0-{L0}, clean anchors.")
-        R.put("heads.main_head", b, np.r_[hs, np.full(N_BOOT, hs)], v.n, "head index", "Head with the largest pooled KL.")
+        R.put("heads.main_head", b, np.array([hs], float), v.n, "head index", "Head with the largest pooled KL across all recordings.")
         R.put("heads.short_mass_main", b, v.pool(v["m_short"][:, hs]), nfin(v["m_short"][:, hs]), "share", f"Attention mass of the main head on lags 0-{L0}.")
-        R.put("heads.loo_main", b, 1 - v.ratio(sg[:, 1 << hs], full), nfin(full), "share", "Share of the specific gain lost when only the main head is switched off.")
-        R.put("heads.only_main", b, v.ratio(sg[:, (2 ** M - 1) ^ (1 << hs)], full), nfin(full), "share", "Share of the specific gain kept when only the main head is left on.")
-        R.put("heads.kl_null_ratio_main", b, v.ratio(v["kl0"][:, hs], v["kl"][:, hs]), nfin(v["kl0"][:, hs], v["kl"][:, hs]), "share", "KL of the main head with zeroed UA / with own UA.")
+        R.put("heads.loo_main", b, 1 - v.ratio(sg[:, 1 << hs], full, positive_den=True), nfin(full), "share", "Share of the specific gain lost when only the main head is switched off.")
+        R.put("heads.only_main", b, v.ratio(sg[:, (2 ** M - 1) ^ (1 << hs)], full, positive_den=True), nfin(full), "share", "Share of the specific gain kept when only the main head is left on.")
+        R.put("heads.kl_null_ratio_main", b, v.ratio(v["kl0"][:, hs], v["kl"][:, hs], positive_den=True), nfin(v["kl0"][:, hs], v["kl"][:, hs]), "share", "KL of the main head with zeroed UA / with own UA.")
         R.put("heads.drift_main", b, v.pool(v["drift"][:, hs]), nfin(v["drift"][:, hs]), "steps over the span",
               "R07: within-segment slope of the main head's expected lag on the anchor index times the clean span.")
         if "short_loss" in d:
             R.put("heads.short_loss", b, v.pool(v["short_loss"]), nfin(v["short_loss"]), "nats per cell",
                   f"R08: specific gain lost when lags 0-{L0} are removed for every head (removal mask, gate recomputed), reward-window anchors, K samples.")
-            R.put("heads.short_loss_share", b, v.ratio(v["short_loss"], v["sg"]), nfin(v["short_loss"]), "share", "The same as a share of the specific gain.")
-            R.put("heads.long_loss_share", b, v.ratio(v["long_loss"], v["g_rw"]), nfin(v["long_loss"]), "share",
+            R.put("heads.short_loss_share", b, v.ratio(v["short_loss"], v["sg"], positive_den=True), nfin(v["short_loss"]), "share", "The same as a share of the specific gain.")
+            R.put("heads.long_loss_share", b, v.ratio(v["long_loss"], v["g_rw"], positive_den=True), nfin(v["long_loss"]), "share",
                   f"Share of the matched gain lost when lags above {L0} are removed (own mask).")
     return hs
 
@@ -427,7 +513,7 @@ def stats_clamp(d, R, C):
             for mode, txt in (("pos", "its position-only profile (keys zeroed: query x lag embedding + lag bias)"),
                               ("static", "its static profile (position term at the mean query)"),
                               ("rev", "the static profile with lags 0-14 in reversed order (control)")):
-                R.put(f"clamp.{mode}{tag}", b, v.ratio(v[f"c_{mode}{tag}"], v["c_m" + tag]), nfin(v[f"c_{mode}{tag}"]), "share",
+                R.put(f"clamp.{mode}{tag}", b, v.ratio(v[f"c_{mode}{tag}"], v["c_m" + tag], positive_den=True), nfin(v[f"c_{mode}{tag}"]), "share",
                       f"Share of the matched gain kept when every head's attention is replaced by {txt}; gate recomputed; "
                       f"{where}, K samples.")
 
@@ -490,18 +576,40 @@ def stats_events(d, R, C):
         if np.nanmax(np.abs(kl[0])) > 0:
             C[f"events.kl.{b}"] = curve(AGES, np.stack(kl, -1), "s after contraction onset", "KL, nats per anchor", ["own clock", "donor's clock (null)"])
         v = View(d, m)
+        fo_cdfs = []
         for c, tag, txt in ((0, "", "own contraction onsets"), (1, "_sham", "the donor's onsets (sham)")):
             h, cnt = v["fo_hist"][:, c], v["fo_n"][:, c]
-            cum = np.cumsum(v.pool(h) / v.pool(h).sum(1, keepdims=True), 1)
-            k = (cum >= 0.5).argmax(1)
-            prev = np.where(k > 0, cum[np.arange(len(cum)), np.maximum(k - 1, 0)], 0.0)
-            med = STEP_S * (k + (0.5 - prev) / np.maximum(cum[np.arange(len(cum)), k] - prev, 1e-12))
+            # Per-recording normalisation before pooling so every recording with >= 1 opened/incident
+            # onset carries equal weight within its subgroup (GUID unit of analysis).
+            h_tot = h.sum(1, keepdims=True)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                h_norm = np.where(h_tot > 0, h / np.where(h_tot > 0, h_tot, 1.0), np.nan)
+                pooled_h = v.pool(h_norm)
+                p_sum = np.nansum(pooled_h, 1, keepdims=True)
+                cum = np.cumsum(np.where(p_sum > 0, pooled_h / np.where(p_sum > 0, p_sum, 1.0), np.nan), 1)
+                valid_draw = np.isfinite(cum).all(1) & (p_sum[:, 0] > 0)
+                k = (cum >= 0.5).argmax(1)
+                prev = np.where(k > 0, cum[np.arange(len(cum)), np.maximum(k - 1, 0)], 0.0)
+                med = STEP_S * (k + (0.5 - prev) / np.maximum(cum[np.arange(len(cum)), k] - prev, 1e-12))
+                med = np.where(valid_draw, med, np.nan)
+                never_rate = np.where(cnt[:, 0] > 0, cnt[:, 2] / np.where(cnt[:, 0] > 0, cnt[:, 0], 1.0), np.nan)
+                # Cumulative probability of having opened by bin k, over all incident onsets per GUID.
+                opened_cdf = np.where(cnt[:, 0:1] > 0, np.cumsum(h, 1) / np.where(cnt[:, 0:1] > 0, cnt[:, 0:1], 1.0), np.nan)
+                fo_cdfs.append(v.pool(opened_cdf))
             R.put(f"events.first_open{tag}", b, med, int((cnt[:, 1] > 0).sum()), "s after onset",
                   f"Median time from {txt} to the first anchor with gate >= {GATE_OPEN} (own UA), among onsets before which "
                   "the gate was shut for 20 s, with a follow-up of at least 60 s, and after which it opens within 180 s; "
-                  "interpolated inside the 4-s bin.")
-            R.put(f"events.never_open{tag}", b, v.pool(cnt[:, 2]) / v.pool(cnt[:, 0]), int((cnt[:, 0] > 0).sum()), "share",
-                  f"Share of such onsets ({txt}) after which the gate does not open (follow-up of at least 60 s).")
+                  "per-recording normalised histogram pooled over GUIDs, grouped-data interpolation on (4k, 4(k+1)] s.")
+            R.put(f"events.never_open{tag}", b, v.pool(never_rate), int((cnt[:, 0] > 0).sum()), "share",
+                  f"Share of such onsets ({txt}) after which the gate does not open (follow-up of at least 60 s); per-recording rate pooled over GUIDs.")
+        if any(np.isfinite(fc[0]).any() for fc in fo_cdfs):
+            C[f"events.first_open_cdf.{b}"] = curve(
+                STEP_S * (1 + np.arange(fo_cdfs[0].shape[1])),
+                np.stack(fo_cdfs, -1),
+                "s after onset",
+                "cumulative share opened",
+                ["own onsets", "donor onsets (sham)"],
+            )
 
 
 def _contrast(v, x, cls, cs, a, b):
@@ -550,7 +658,7 @@ def stats_groups(d, R, C, hs):
     if "g_slow" in d:
         for b, m in bl.items():
             w = View(d, m)
-            R.put("groups.slow", b, w.ratio(w["gm"] - w["g_slow"], w["gm"] - w["gs"]), nfin(w["g_slow"]), "share",
+            R.put("groups.slow", b, w.ratio(w["gm"] - w["g_slow"], w["gm"] - w["gs"], positive_den=True), nfin(w["g_slow"]), "share",
                   "R50: share of the specific gain lost when the slow UA scattering channels (filter delay of 100 s or more) "
                   "are taken from the donor, values and flags; joint mask, reward-window anchors.")
 
@@ -571,21 +679,28 @@ def stats_irf(d, R, C):
                                               "head channel (index into the head's channels)", "share of anchors with an open gate", ["own UA", "wrong UA"])
         dl = v["delay"]
         R.put("irf.open_level", b, v.pool(v["open0"]), nfin(v["open0"]), "share", "Share of anchors with an open gate on the level channel, own UA.")
-        for qn, q in (("median", 50), ("q25", 25), ("q75", 75)):
-            vals = np.array([np.nanpercentile(dl, q)] + [np.nanpercentile(np.repeat(dl, w.astype(int)), q) if w.sum() else np.nan
-                                                        for w in v.W[1:201]]) if np.isfinite(dl).any() else np.full(2, np.nan)
+        for qn, q in (("median", 0.50), ("q25", 0.25), ("q75", 0.75)):
+            vals = wquantile(dl, v.W, q) if np.isfinite(dl).any() else np.full(2, np.nan)
             R.put(f"irf.delay_{qn}", b, vals, nfin(dl), "s",
                   f"{qn} over recordings of the level-channel IRF delay (most negative point of the IRF, anchors with an open gate; "
-                  "segment median, then mean over the recording's segments). Includes the channel's filter latency. Interval from 200 draws. "
+                  f"segment median, then mean over the recording's segments). Includes the channel's filter latency. Interval from {N_BOOT} draws. "
                   "Recordings weighted equally: a quantile over recordings, not the subgroup-equal mean.")
         a, c = d["delay@half"][m][:, 0].astype(float), d["delay@half"][m][:, 1].astype(float)
         ok = np.isfinite(a) & np.isfinite(c)
 
         def rel(w):
             w = w[ok]
-            ma, mc = (w * a[ok]).sum() / w.sum(), (w * c[ok]).sum() / w.sum()
-            r = (w * (a[ok] - ma) * (c[ok] - mc)).sum() / np.sqrt((w * (a[ok] - ma) ** 2).sum() * (w * (c[ok] - mc) ** 2).sum())
-            return 2 * r / (1 + r)
+            ws = w.sum()
+            if ws <= 0:
+                return np.nan
+            ma, mc = (w * a[ok]).sum() / ws, (w * c[ok]).sum() / ws
+            den = np.sqrt((w * (a[ok] - ma) ** 2).sum() * (w * (c[ok] - mc) ** 2).sum())
+            if not (den > 0):
+                return np.nan
+            r = (w * (a[ok] - ma) * (c[ok] - mc)).sum() / den
+            if r <= -1.0 + 1e-9:
+                return np.nan
+            return float(2.0 * r / (1.0 + r))
         if ok.sum() > 10:
             R.put("irf.delay_reliability", b, np.array([rel(w) for w in v.W]), int(ok.sum()), "reliability",
                   "Split-half reliability of the per-recording delay: correlation between odd and even segments, Spearman-Brown corrected. "
@@ -603,9 +718,14 @@ def stats_irf(d, R, C):
 
                     def corr(w, x=x, y=y, okk=okk):
                         w = w[okk]
-                        mx, my = (w * x[okk]).sum() / w.sum(), (w * y[okk]).sum() / w.sum()
-                        return (w * (x[okk] - mx) * (y[okk] - my)).sum() / np.sqrt((w * (x[okk] - mx) ** 2).sum() * (w * (y[okk] - my) ** 2).sum())
-                    R.put(f"irf.r_{e}_{q}_recordings", b, np.array([corr(w) for w in v.W]), int(okk.sum()), "correlation",
+                        ws = w.sum()
+                        if ws <= 0:
+                            return np.nan
+                        mx, my = (w * x[okk]).sum() / ws, (w * y[okk]).sum() / ws
+                        den = np.sqrt((w * (x[okk] - mx) ** 2).sum() * (w * (y[okk] - my) ** 2).sum())
+                        return float((w * (x[okk] - mx) * (y[okk] - my)).sum() / den) if den > 0 else np.nan
+                    vals_r = np.array([corr(w) for w in v.W]) if okk.sum() > 2 else np.full(2, np.nan)
+                    R.put(f"irf.r_{e}_{q}_recordings", b, vals_r, int(okk.sum()), "correlation",
                           f"Across recordings: Pearson correlation of the GUID means of the head's evidence ({etxt}) and {qtxt}. "
                           "Recordings weighted equally, not subgroup-equal.")
                     R.put(f"irf.r_{e}_{q}_anchors", b, v.pool(v[f"r_{e}_{q}"]), nfin(v[f"r_{e}_{q}"]), "correlation",
@@ -706,102 +826,720 @@ def verdict(row):
     return "differs"
 
 
+# ----------------------------------------------------------------------------- publication figure style
+_COLOR_INK = "#272727"
+_COLOR_MUTED = "#5A5A5A"
+_COLOR_GRID = "#EFEFEF"
+_COLOR_ZERO = "#9CA3AF"
+_COLOR_PRIMARY = "#0F4D92"    # own UA / fed UA / main result
+_COLOR_CONTRAST = "#B64342"   # donor UA (surA) / FHR contrast / reversed control
+_COLOR_TEAL = "#2E8B8B"       # secondary arm (surB) / Shapley gain share
+_COLOR_REF = "#D97706"        # reference checkpoint 369
+_COLOR_NULL = "#6B7280"       # null clock / sham / zeroed UA
+_COLOR_SHADE = "#DCE8F6"      # subtle post-onset window shading
+_COLOR_DIP_SHADE = "#FADBD8"  # subtle donor-clock dip window shading
+
+# Severity-ordered clinical classes matching `figures_seam.CLINICAL_CLASS_COLORS`.
+_CLASS_ORDER = ("healthy_no_bg", "healthy_bg", "acidosis", "hie")
+_CLASS_LABELS = {
+    "healthy_no_bg": "Healthy\n(no BG)",
+    "healthy_bg": "Healthy\n(BG)",
+    "acidosis": "Acidosis",
+    "hie": "HIE",
+}
+_CLASS_COLORS = {
+    "healthy_no_bg": "#1F9D6B",
+    "healthy_bg": "#52B788",
+    "acidosis": "#E8A33D",
+    "hie": "#C0392B",
+}
+
+# Semantic curve styling keyed by series label substring so arm colors never flip between figures.
+_SERIES_STYLE = {
+    "own UA on the donor's clock (null)": (_COLOR_NULL, "--", 1.5),
+    "donor's clock (null)": (_COLOR_NULL, "--", 1.5),
+    "donor onsets (sham)": (_COLOR_NULL, "--", 1.5),
+    "donor UA": (_COLOR_CONTRAST, "-", 1.8),
+    "wrong UA": (_COLOR_CONTRAST, "-", 1.8),
+    "own UA": (_COLOR_PRIMARY, "-", 1.9),
+    "own clock": (_COLOR_PRIMARY, "-", 1.9),
+    "own onsets": (_COLOR_PRIMARY, "-", 1.9),
+}
+
+_FIGURE_STYLE = {
+    "font.family": "sans-serif",
+    "font.sans-serif": ["Arial", "Helvetica", "DejaVu Sans", "sans-serif"],
+    "mathtext.fontset": "dejavusans",
+    "font.size": 8.5,
+    "axes.titlesize": 9.5,
+    "axes.titleweight": "normal",
+    "axes.labelsize": 8.5,
+    "xtick.labelsize": 7.8,
+    "ytick.labelsize": 7.8,
+    "legend.fontsize": 7.4,
+    "text.color": _COLOR_INK,
+    "axes.titlecolor": _COLOR_INK,
+    "axes.labelcolor": _COLOR_INK,
+    "xtick.labelcolor": _COLOR_INK,
+    "ytick.labelcolor": _COLOR_INK,
+    "axes.linewidth": 1.0,
+    "axes.edgecolor": _COLOR_INK,
+    "axes.spines.top": False,
+    "axes.spines.right": False,
+    "xtick.color": _COLOR_INK,
+    "ytick.color": _COLOR_INK,
+    "xtick.major.width": 0.9,
+    "ytick.major.width": 0.9,
+    "xtick.major.size": 3.2,
+    "ytick.major.size": 3.2,
+    "grid.color": _COLOR_GRID,
+    "grid.linewidth": 0.65,
+    "legend.frameon": True,
+    "legend.framealpha": 0.92,
+    "legend.edgecolor": "none",
+    "legend.facecolor": "white",
+    "figure.facecolor": "white",
+    "savefig.facecolor": "white",
+    "savefig.dpi": 300,
+}
+
+
 def _yerr(row):
-    """Error-bar deltas of a row with a finite estimate, never negative (a percentile interval need not
-    contain the sample estimate); zero without an interval."""
+    r"""Return non-negative ``[[lo], [hi]]`` error-bar deltas for a row with a finite estimate.
+
+    A percentile bootstrap interval need not contain the point estimate; negative deltas are
+    clamped to zero. Rows without a ``ci95`` return zero deltas.
+
+    Args:
+        row: Statistic row dict carrying ``estimate`` and ``ci95``.
+
+    Returns:
+        ``[[lo_delta], [hi_delta]]`` compatible with ``matplotlib.axes.Axes.errorbar``.
+    """
     est, ci = row["estimate"], row["ci95"] or [row["estimate"]] * 2
     return [[max(0.0, est - ci[0])], [max(0.0, ci[1] - est)]]
 
 
-def figures(curves, rows, out, hb):
+def _ref_err(ref):
+    """Return non-negative ``[[lo], [hi]]`` error-bar deltas for a reference entry, or ``None``."""
+    if not ref or not ref.get("ci95"):
+        return None
+    val, ci = ref["value"], ref["ci95"]
+    return [[max(0.0, val - ci[0])], [max(0.0, ci[1] - val)]]
+
+
+def _panel_title(ax, title, letter=None, subtitle=None):
+    """Set a crisp left-aligned title with an optional bold panel letter and muted subtitle."""
+    prefix = f"$\\mathbf{{{letter}}}$  " if letter else ""
+    full = f"{prefix}{title}" + (f"  ({subtitle})" if subtitle else "")
+    ax.set_title(full, loc="left", fontsize=9.2, pad=7)
+
+
+def _add_footer(fig, text=CLOCK):
+    """Place a single-line muted provenance/clock footnote at the bottom-left of ``fig``."""
+    fig.text(0.015, 0.012, text, fontsize=6.5, color=_COLOR_MUTED, ha="left", va="bottom")
+
+
+def _fmt_short(x, unit=""):
+    """Compact label formatter for direct numeric annotations on plots."""
+    if x is None or not np.isfinite(x):
+        return ""
+    if (unit + " ").startswith("s "):
+        return f"{x:.1f} s"
+    if abs(x) >= 1.0:
+        return f"{x:.2f}"
+    if abs(x) >= 0.01:
+        return f"{x:.3f}"
+    return f"{x:.4f}"
+
+
+def figures(curves, rows, out, hb, info=None):
+    r"""Render publication-style diagnostic figures for the lag analysis into ``<out>/figures/``.
+
+    Applies a scoped ``matplotlib.pyplot.rc_context`` matching the evaluation suite's paper style
+    (open spines, sans-serif typography, 300 DPI, severity-coded clinical palette, semantic arm
+    colours locked across figures, reference 95% intervals, and stored-clock footnotes).
+
+    Args:
+        curves: Dict of pooled curve payloads built by ``stats_*``.
+        rows: List of statistic row dicts built by ``stats_*``.
+        out: Run output directory (``figures/`` is created beneath it).
+        hb: Headline block name (typically ``"adverse"`` or ``"all"``).
+        info: Optional ``run_info`` dict used to label the 0–60 s post-onset window accurately.
+
+    Returns:
+        List of rendered PNG filenames inside ``<out>/figures/``.
+    """
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
+    from matplotlib.lines import Line2D
 
-    fig_dir = out / "figures"
-    fig_dir.mkdir(exist_ok=True)
+    fig_dir = Path(out) / "figures"
+    fig_dir.mkdir(parents=True, exist_ok=True)
     made = []
+    by = {(r["id"], r["block"]): r for r in rows}
+    rw_info = (info or {}).get("reward_window") or {}
+    rw_label = (
+        "Reward window of objective (0–60 s)"
+        if rw_info.get("objective_active", True)
+        else "Post-onset window (0–60 s)"
+    )
 
-    def save(fig, name):
-        fig.tight_layout()
-        fig.savefig(fig_dir / name, dpi=150)
+    def save(fig, name, footer=CLOCK, bottom=0.055):
+        if footer:
+            _add_footer(fig, footer)
+            fig.tight_layout(rect=(0.0, bottom, 1.0, 1.0))
+        else:
+            fig.tight_layout()
+        fig.savefig(fig_dir / name, dpi=300)
         plt.close(fig)
         made.append(name)
 
-    def draw(ax, c, shade=None):
-        x = np.array(c["x"])
+    def series_style(name, idx):
+        if name in _SERIES_STYLE:
+            return _SERIES_STYLE[name]
+        fallback = (_COLOR_PRIMARY, _COLOR_CONTRAST, _COLOR_TEAL, _COLOR_NULL)
+        return fallback[idx % len(fallback)], "-", 1.8
+
+    def draw_curve(ax, c, shade=None, shade_label=None, vline0=False, markers=False):
+        x = np.asarray(c["x"], float)
         for j, name in enumerate(c["series"]):
-            ax.plot(x, c["y"][j], label=name or None, lw=1.6)
-            ax.fill_between(x, c["lo"][j], c["hi"][j], alpha=0.2)
-        if shade:
-            ax.axvspan(*shade, color="0.85", zorder=0, label="reward window of the objective")
-        ax.axhline(0, color="0.5", lw=0.6)
+            color, ls, lw = series_style(name, j)
+            y = np.asarray(c["y"][j], float)
+            lo = np.asarray(c["lo"][j], float)
+            hi = np.asarray(c["hi"][j], float)
+            kw = {"marker": "o", "ms": 3.4, "markeredgecolor": "white", "markeredgewidth": 0.4} if markers else {}
+            ax.plot(x, y, label=name or None, color=color, ls=ls, lw=lw, zorder=3, **kw)
+            ax.fill_between(x, lo, hi, color=color, alpha=0.16, lw=0.0, zorder=2)
+        if shade is not None:
+            ax.axvspan(*shade, color=_COLOR_SHADE, alpha=0.65, zorder=0, label=shade_label)
+        if vline0:
+            ax.axvline(0.0, color=_COLOR_ZERO, ls=":", lw=0.9, zorder=1)
+        ax.axhline(0.0, color=_COLOR_ZERO, ls="-", lw=0.7, zorder=1)
+        ax.grid(axis="y", zorder=0)
         ax.set_xlabel(c["xlabel"])
         ax.set_ylabel(c["ylabel"])
-        if any(c["series"]) or shade:
-            ax.legend(fontsize=7)
+        handles, labels_ = ax.get_legend_handles_labels()
+        if handles:
+            ax.legend(loc="best", handlelength=2.0, borderpad=0.35)
 
-    by = {(r["id"], r["block"]): r for r in rows}
+    def draw_hforest(ax, entries, xlabel, vlines=(0.0,), show_ref=True, annotate_vals=True):
+        """Horizontal dot-and-whisker forest plot with optional reference diamonds + CIs."""
+        keep = [
+            (r, lbl, clr, ref_override)
+            for (r, lbl, clr, ref_override) in entries
+            if r is not None and np.isfinite(r["estimate"])
+        ]
+        if not keep:
+            return 0, False
+        ys = np.arange(len(keep))[::-1]
+        has_ref = False
+        for y, (r, _lbl, clr, ref_ov) in zip(ys, keep):
+            ax.errorbar(
+                r["estimate"], y, xerr=_yerr(r), fmt="o", color=clr, ms=5.2,
+                elinewidth=1.4, capsize=2.8, capthick=1.1, zorder=4,
+            )
+            ref = ref_ov if ref_ov is not None else r.get("reference")
+            if show_ref and ref and ref.get("value") is not None:
+                has_ref = True
+                rerr = _ref_err(ref)
+                if rerr is not None:
+                    ax.errorbar(
+                        ref["value"], y - 0.24, xerr=rerr, fmt="D", color=_COLOR_REF,
+                        ms=3.8, elinewidth=1.0, capsize=2.0, alpha=0.9, zorder=3,
+                    )
+                else:
+                    ax.plot(ref["value"], y - 0.24, "D", color=_COLOR_REF, ms=3.8, alpha=0.9, zorder=3)
+        for vl in vlines:
+            ax.axvline(vl, color=_COLOR_ZERO, ls="--" if vl != 0.0 else "-", lw=0.8, zorder=1)
+        ax.set_yticks(ys, [lbl for _, lbl, _, _ in keep])
+        ax.set_ylim(-0.65, len(keep) - 0.35)
+        ax.grid(axis="x", zorder=0)
+        ax.set_xlabel(xlabel)
+        if annotate_vals:
+            xlo, xhi = ax.get_xlim()
+            span = max(xhi - xlo, 1e-6)
+            ax.set_xlim(xlo, xhi + 0.24 * span)
+            for y, (r, _lbl, _clr, _rov) in zip(ys, keep):
+                hi_pt = max(r["estimate"], (r["ci95"][1] if r["ci95"] else r["estimate"]))
+                ax.text(
+                    hi_pt + 0.03 * span, y, _fmt_short(r["estimate"], r.get("unit", "")),
+                    va="center", ha="left", fontsize=7.2, color=_COLOR_MUTED,
+                )
+        return len(keep), has_ref
 
-    def bars(ax, ids, labels, ylabel, ref=True):
-        rs = [by.get((i, hb)) for i in ids]
-        keep = [(r, l) for r, l in zip(rs, labels) if r is not None and np.isfinite(r["estimate"])]
-        for k, (r, l) in enumerate(keep):
-            ax.errorbar(k, r["estimate"], yerr=_yerr(r), fmt="o", color="C0", capsize=3)
-            if ref and r["reference"]:
-                ax.plot(k + 0.2, r["reference"]["value"], "s", color="C1", ms=4)
-        ax.set_xticks(range(len(keep)), [l for _, l in keep], fontsize=7, rotation=20)
-        ax.axhline(0, color="0.5", lw=0.6)
-        ax.set_ylabel(ylabel)
-        return len(keep)
+    with plt.rc_context(_FIGURE_STYLE):
+        # ------------------------------------------------------------------ 1. Gain by horizon
+        c_hor = curves.get(f"gain.sg_by_horizon.{hb}")
+        if c_hor:
+            fig, ax = plt.subplots(figsize=(6.4, 3.4))
+            draw_curve(ax, c_hor, markers=True)
+            ax.set_xlabel("Forecast horizon (s ahead of anchor)")
+            ax.set_ylabel("Specific gain (nats / cell)")
+            _panel_title(ax, "Specific UA gain by forecast horizon", subtitle=f"{hb} block")
+            sg_row = by.get(("gain.sg_rw", hb))
+            if sg_row and np.isfinite(sg_row["estimate"]):
+                ax.text(
+                    0.98, 0.94, f"RW mean: {_fmt_short(sg_row['estimate'])} nats/cell",
+                    transform=ax.transAxes, ha="right", va="top", fontsize=7.5, color=_COLOR_MUTED,
+                    bbox={"boxstyle": "round,pad=0.3", "fc": "white", "ec": _COLOR_GRID},
+                )
+            save(fig, "gain_sg_by_horizon.png")
 
-    for name, title, shade in (("gain.sg_by_horizon", "Specific gain by forecast horizon", None),
-                               ("shift.tuning", "Gain kept against the shift of the own UA", None),
-                               ("clock.donor_clock", "Gain on the donor's contraction clock", None),
-                               ("events.gain", "Gain locked on contraction onset", (0, 60)),
-                               ("events.gate", "Gate (own UA) locked on contraction onset", (0, 60)),
-                               ("events.kl", "KL locked on contraction onset", (0, 60)),
-                               ("irf.open_by_channel", "IRF gate open share by head channel", None)):
-        c = curves.get(f"{name}.{hb}")
-        if c:
-            fig, ax = plt.subplots(figsize=(6, 3.6))
-            draw(ax, c, shade)
-            ax.set_title(f"{title} ({hb} block)", fontsize=9)
-            save(fig, name.replace(".", "_") + ".png")
-    if "raw.fhr.all" in curves:
-        fig, axs = plt.subplots(2, 1, figsize=(6, 5), sharex=True)
-        draw(axs[0], curves["raw.fhr.all"])
-        draw(axs[1], curves["raw.ua.all"])
-        axs[0].set_xlabel("")
-        axs[0].set_title("Raw signals around the UA peak of a contraction (all recordings)", fontsize=9)
-        save(fig, "raw_peak_locked.png")
-    for name, ids, labels, ylabel in (
-            ("gain_arms.png", ["gain.gain_matched_rw", "gain.gain_surA_rw", "gain.gain_surB_rw", "gain.gain_null_rw", "gain.sg_rw",
-                               "gain.sg_surB_rw", "gain.sg_all", "gain.sg_outside_rw"],
-             ["own UA", "surA", "surB", "zeroed UA", "specific (surA)", "specific (surB)", "specific, all anchors",
-              "specific, outside reward window"], "gain, nats per cell"),
-            ("heads.png", [f"heads.{k}_h{h}" for k in ("kl_share", "shapley") for h in range(8)],
-             [f"{k} h{h}" for k in ("KL share", "gain share") for h in range(8)], "share"),
-            ("clamp.png", ["clamp.pos", "clamp.static", "clamp.rev"], ["position only", "static", "reversed (control)"], "share of the gain kept"),
-            ("clock_ownership.png", [f"clock.omega{f}_{q}" for q in ("gate", "kl", "lag") for f in ("", "F")],
-             [f"{q}: {o}" for q in ("gate", "KL", "lag") for o in ("fed UA", "FHR")], "ownership (correlation)")):
-        fig, ax = plt.subplots(figsize=(6, 3.6))
-        if bars(ax, ids, labels, ylabel):
-            ax.set_title(f"{name[:-4].replace('_', ' ')} ({hb} block; orange = reference: checkpoint 369, lag study)", fontsize=8)
-            save(fig, name)
-        else:
-            plt.close(fig)
-    cl = [r for r in rows if r["step"] == "groups" and r["block"] in CLASSES and r["id"].split(".")[1] in ("sg", "gate_open")]
-    if cl:
-        fig, axs = plt.subplots(1, 2, figsize=(8, 3.4))
-        for ax, q, yl in zip(axs, ("sg", "gate_open"), ("specific gain, nats per cell", "gate open share")):
-            rs = [r for r in cl if r["id"].split(".")[1] == q and np.isfinite(r["estimate"])]
-            for k, r in enumerate(rs):
-                ax.errorbar(k, r["estimate"], yerr=_yerr(r), fmt="o", capsize=3, color="C0")
-            ax.set_xticks(range(len(rs)), [r["block"] for r in rs], fontsize=7, rotation=20)
-            ax.set_ylabel(yl)
-        axs[0].set_title("By class (GUID means, 95 % bootstrap interval)", fontsize=9)
-        save(fig, "groups_class.png")
+        # ------------------------------------------------------------------ 2. Gain arms (2-panel forest)
+        raw_arm_specs = [
+            ("gain.gain_matched_rw", "Own UA (matched)", _COLOR_PRIMARY),
+            ("gain.gain_surA_rw", "Donor UA (surA)", _COLOR_CONTRAST),
+            ("gain.gain_surB_rw", "Same-rec. ≥40 min (surB)", _COLOR_TEAL),
+            ("gain.gain_null_rw", "Zeroed UA (null)", _COLOR_NULL),
+        ]
+        spec_arm_specs = [
+            ("gain.sg_rw", "0–60 s post-onset (vs. surA)", _COLOR_PRIMARY),
+            ("gain.sg_surB_rw", "0–60 s post-onset (vs. surB)", _COLOR_TEAL),
+            ("gain.sg_all", "All anchors (vs. surA)", _COLOR_PRIMARY),
+            ("gain.sg_post_60_180", "60–180 s post-onset", _COLOR_MUTED),
+            ("gain.sg_outside_rw", "Outside 0–60 s window", _COLOR_MUTED),
+            ("gain.sg_quiet", "Quiet (>180 s / no onset)", _COLOR_NULL),
+        ]
+        raw_entries = [(by.get((i, hb)), lbl, clr, None) for i, lbl, clr in raw_arm_specs]
+        spec_entries = [(by.get((i, hb)), lbl, clr, None) for i, lbl, clr in spec_arm_specs]
+        has_raw = any(e[0] is not None and np.isfinite(e[0]["estimate"]) for e in raw_entries)
+        has_spec = any(e[0] is not None and np.isfinite(e[0]["estimate"]) for e in spec_entries)
+        if has_raw or has_spec:
+            ncols = int(has_raw) + int(has_spec)
+            if ncols == 2:
+                fig, axs = plt.subplots(1, 2, figsize=(10.4, 3.6), gridspec_kw={"width_ratios": [1.0, 1.15]})
+                ax_raw, ax_spec = axs[0], axs[1]
+            else:
+                fig, ax_single = plt.subplots(1, 1, figsize=(6.2, 3.5))
+                ax_raw = ax_single if has_raw else None
+                ax_spec = ax_single if has_spec else None
+            n0 = n1 = 0
+            ref0 = ref1 = False
+            if has_raw:
+                n0, ref0 = draw_hforest(ax_raw, raw_entries, "Forecast gain (nats / cell)")
+                _panel_title(ax_raw, "Raw gain by UA arm (0–60 s)", letter="a" if ncols == 2 else None, subtitle=f"{hb} block")
+            if has_spec:
+                n1, ref1 = draw_hforest(ax_spec, spec_entries, "Specific UA gain (nats / cell)")
+                _panel_title(ax_spec, "Specific gain across windows", letter="b" if ncols == 2 else None, subtitle=f"{hb} block")
+            if ref0 or ref1:
+                leg_ax = ax_spec if ref1 else ax_raw
+                leg_ax.legend(
+                    handles=[
+                        Line2D([0], [0], marker="o", color=_COLOR_PRIMARY, lw=1.2, ms=5, label="This run (95% CI)"),
+                        Line2D([0], [0], marker="D", color=_COLOR_REF, lw=1.0, ms=4, label="Ref: ckpt 369"),
+                    ],
+                    loc="lower right",
+                )
+            if n0 or n1:
+                save(fig, "gain_arms.png")
+            else:
+                plt.close(fig)
+
+        # ------------------------------------------------------------------ 3. Shift tuning curve
+        c_shift = curves.get(f"shift.tuning.{hb}")
+        if c_shift:
+            fig, ax = plt.subplots(figsize=(6.4, 3.5))
+            draw_curve(ax, c_shift, vline0=True, markers=True)
+            ax.axhline(0.5, color=_COLOR_CONTRAST, ls="--", lw=0.9, zorder=1, label="50% retention ($W_{50}$)")
+            ax.set_xlabel("Shift of own UA (s; positive = UA delayed)")
+            ax.set_ylabel("Share of unshifted gain kept")
+            _panel_title(ax, "Temporal tuning under UA shift", subtitle=f"{hb} block")
+            w50_r, d0_r = by.get(("shift.W50", hb)), by.get(("shift.delta0", hb))
+            parts = []
+            if w50_r and np.isfinite(w50_r["estimate"]):
+                parts.append(f"$W_{{50}} = {w50_r['estimate']:.1f}$ s")
+            if d0_r and np.isfinite(d0_r["estimate"]):
+                parts.append(f"$\\delta_0 = {d0_r['estimate']:+.1f}$ s")
+            if parts:
+                lo_y, hi_y = ax.get_ylim()
+                ax.set_ylim(lo_y, hi_y + 0.16 * max(hi_y - lo_y, 0.1))
+                ax.text(
+                    0.98, 0.96, "   |   ".join(parts), transform=ax.transAxes,
+                    ha="right", va="top", fontsize=7.6, color=_COLOR_INK,
+                    bbox={"boxstyle": "round,pad=0.32", "fc": "white", "ec": _COLOR_GRID},
+                )
+            ax.legend(loc="lower center", ncol=2)
+            save(fig, "shift_tuning.png")
+
+        # ------------------------------------------------------------------ 4. Shift tracking index kappa (NEW)
+        kappa_rows = sorted(
+            [r for r in rows if r["block"] == hb and r["id"].startswith("shift.kappa_h") and np.isfinite(r["estimate"])],
+            key=lambda r: int(r["id"].split("_h")[1]),
+        )
+        if kappa_rows:
+            mh_row = by.get(("heads.main_head", hb))
+            mh = int(mh_row["estimate"]) if mh_row and np.isfinite(mh_row["estimate"]) else None
+            fig, ax = plt.subplots(figsize=(6.0, max(2.8, 0.52 * len(kappa_rows) + 1.3)))
+            entries = [
+                (
+                    r,
+                    f"Head {int(r['id'].split('_h')[1])}" + (" (main)" if mh == int(r["id"].split("_h")[1]) else ""),
+                    _COLOR_PRIMARY if mh == int(r["id"].split("_h")[1]) else _COLOR_TEAL,
+                    None,
+                )
+                for r in kappa_rows
+            ]
+            _, has_ref = draw_hforest(ax, entries, r"Tracking index $\kappa$ (0 = fixed filter, 1 = pure tracker)", vlines=(0.0, 1.0))
+            ax.set_xlim(min(-0.08, ax.get_xlim()[0]), max(1.12, ax.get_xlim()[1]))
+            _panel_title(ax, r"Attention tracking index $\kappa$ per head", subtitle=f"{hb} block")
+            if has_ref:
+                ax.legend(
+                    handles=[
+                        Line2D([0], [0], marker="o", color=_COLOR_PRIMARY, lw=1.2, ms=5, label="This run (95% CI)"),
+                        Line2D([0], [0], marker="D", color=_COLOR_REF, lw=1.0, ms=4, label="Ref: ckpt 369"),
+                    ],
+                    loc="lower right",
+                )
+            save(fig, "shift_kappa.png")
+
+        # ------------------------------------------------------------------ 5. Heads (2-panel: shares + lag profile)
+        kl_h_rows = sorted(
+            [r for r in rows if r["block"] == hb and r["id"].startswith("heads.kl_share_h") and np.isfinite(r["estimate"])],
+            key=lambda r: int(r["id"].split("_h")[1]),
+        )
+        if kl_h_rows:
+            head_ids = [int(r["id"].split("_h")[1]) for r in kl_h_rows]
+            mh_row = by.get(("heads.main_head", hb))
+            mh = int(mh_row["estimate"]) if mh_row and np.isfinite(mh_row["estimate"]) else None
+            elag_rows = [by.get((f"heads.elag_h{h}", hb)) for h in head_ids]
+            has_elag = any(r is not None and np.isfinite(r["estimate"]) for r in elag_rows)
+            fig, axs = plt.subplots(1, 2 if has_elag else 1, figsize=(9.8 if has_elag else 5.8, 3.6))
+            ax0 = axs[0] if has_elag else axs
+            xs = np.arange(len(head_ids), dtype=float)
+            w_bar = 0.34
+            has_ref = False
+            for idx, h in enumerate(head_ids):
+                r_kl = by.get((f"heads.kl_share_h{h}", hb))
+                r_sh = by.get((f"heads.shapley_h{h}", hb))
+                if r_kl and np.isfinite(r_kl["estimate"]):
+                    ax0.bar(xs[idx] - w_bar / 2, r_kl["estimate"], width=w_bar, color=_COLOR_PRIMARY,
+                            alpha=0.88, edgecolor=_COLOR_INK, lw=0.35, label="KL share" if idx == 0 else None, zorder=3)
+                    ax0.errorbar(xs[idx] - w_bar / 2, r_kl["estimate"], yerr=_yerr(r_kl), fmt="none",
+                                 ecolor=_COLOR_INK, elinewidth=1.0, capsize=2.5, zorder=4)
+                    ref_kl = by.get(("heads.kl_share_main", hb), {}).get("reference") if h == mh else None
+                    if ref_kl and ref_kl.get("value") is not None:
+                        has_ref = True
+                        ax0.plot(xs[idx] - w_bar / 2, ref_kl["value"], "D", color=_COLOR_REF, ms=4.5, zorder=5)
+                if r_sh and np.isfinite(r_sh["estimate"]):
+                    ax0.bar(xs[idx] + w_bar / 2, r_sh["estimate"], width=w_bar, color=_COLOR_TEAL,
+                            alpha=0.88, edgecolor=_COLOR_INK, lw=0.35, label="Shapley gain share" if idx == 0 else None, zorder=3)
+                    ax0.errorbar(xs[idx] + w_bar / 2, r_sh["estimate"], yerr=_yerr(r_sh), fmt="none",
+                                 ecolor=_COLOR_INK, elinewidth=1.0, capsize=2.5, zorder=4)
+                    ref_sh = by.get(("heads.shapley_main", hb), {}).get("reference") if h == mh else None
+                    if ref_sh and ref_sh.get("value") is not None:
+                        has_ref = True
+                        ax0.plot(xs[idx] + w_bar / 2, ref_sh["value"], "D", color=_COLOR_REF, ms=4.5, zorder=5)
+            hlabels = [f"h{h}" + ("\n(main)" if h == mh else "") for h in head_ids]
+            ax0.set_xticks(xs, hlabels)
+            ax0.axhline(0.0, color=_COLOR_ZERO, lw=0.7)
+            ax0.set_ylabel("Share of total")
+            ax0.grid(axis="y", zorder=0)
+            _panel_title(ax0, "Head KL & Shapley gain share", letter="a" if has_elag else None, subtitle=f"{hb} block")
+            handles, labels_ = ax0.get_legend_handles_labels()
+            if has_ref:
+                handles.append(Line2D([0], [0], marker="D", color=_COLOR_REF, ls="none", ms=4.5, label="Ref: ckpt 369 (main)"))
+            if handles:
+                ax0.legend(handles=handles, loc="upper right")
+            if has_elag:
+                ax1 = axs[1]
+                for idx, (h, r_el) in enumerate(zip(head_ids, elag_rows)):
+                    if r_el and np.isfinite(r_el["estimate"]):
+                        clr = _COLOR_PRIMARY if h == mh else _COLOR_TEAL
+                        ax1.errorbar(
+                            xs[idx], r_el["estimate"] * STEP_S,
+                            yerr=[[v[0] * STEP_S] for v in _yerr(r_el)],
+                            fmt="o", color=clr, ms=5.5, elinewidth=1.4, capsize=3.0, zorder=4,
+                        )
+                        ref_el = r_el.get("reference")
+                        if ref_el and ref_el.get("value") is not None:
+                            ax1.plot(xs[idx] + 0.16, ref_el["value"] * STEP_S, "D", color=_COLOR_REF, ms=4.0, zorder=3)
+                        r_sm = by.get((f"heads.short_mass_h{h}", hb))
+                        if r_sm and np.isfinite(r_sm["estimate"]):
+                            ax1.text(
+                                xs[idx], r_el["estimate"] * STEP_S,
+                                f"  {100 * r_sm['estimate']:.0f}% ≤60s",
+                                fontsize=6.8, color=_COLOR_MUTED, va="bottom", ha="left",
+                            )
+                ax1.set_xticks(xs, hlabels)
+                ax1.set_ylabel("Expected lag (s, stored clock)")
+                ax1.grid(axis="y", zorder=0)
+                _panel_title(ax1, "Expected lag & short-lag mass", letter="b", subtitle=f"{hb} block")
+                r_sl = by.get(("heads.short_loss_share", hb))
+                if r_sl and np.isfinite(r_sl["estimate"]):
+                    ax1.text(
+                        0.98, 0.94, f"Short-lag ablation loss: {100 * r_sl['estimate']:.0f}%",
+                        transform=ax1.transAxes, ha="right", va="top", fontsize=7.3, color=_COLOR_MUTED,
+                        bbox={"boxstyle": "round,pad=0.28", "fc": "white", "ec": _COLOR_GRID},
+                    )
+            save(fig, "heads.png")
+
+        # ------------------------------------------------------------------ 6. Clamp (horizontal forest)
+        clamp_entries = [
+            (by.get(("clamp.pos", hb)), "Position only\n(keys zeroed)", _COLOR_PRIMARY, None),
+            (by.get(("clamp.static", hb)), "Static profile\n(cross-fit mean query)", _COLOR_TEAL, None),
+            (by.get(("clamp.rev", hb)), "Reversed lags 0–14\n(negative control)", _COLOR_CONTRAST, None),
+        ]
+        if any(e[0] is not None and np.isfinite(e[0]["estimate"]) for e in clamp_entries):
+            fig, ax = plt.subplots(figsize=(6.4, 3.2))
+            n_cl, has_ref = draw_hforest(ax, clamp_entries, "Share of matched gain kept", vlines=(0.0, 1.0))
+            _panel_title(ax, "Content-free attention clamps", subtitle=f"{hb} block")
+            if has_ref:
+                ax.legend(
+                    handles=[
+                        Line2D([0], [0], marker="o", color=_COLOR_PRIMARY, lw=1.2, ms=5, label="This run (95% CI)"),
+                        Line2D([0], [0], marker="D", color=_COLOR_REF, lw=1.0, ms=4, label="Ref: ckpt 369"),
+                    ],
+                    loc="lower right",
+                )
+            if n_cl:
+                save(fig, "clamp.png")
+            else:
+                plt.close(fig)
+
+        # ------------------------------------------------------------------ 7. Clock ownership (paired)
+        own_quantities = [("gate", "Gate logit"), ("kl", "Log KL (main head)"), ("lag", "Expected lag (main)")]
+        has_own = any(
+            by.get((f"clock.omega{f}_{q}", hb)) is not None and np.isfinite(by[(f"clock.omega{f}_{q}", hb)]["estimate"])
+            for q, _ in own_quantities for f in ("", "F")
+        )
+        if has_own:
+            fig, ax = plt.subplots(figsize=(6.6, 3.4))
+            ys = np.arange(len(own_quantities))[::-1].astype(float)
+            off = 0.16
+            has_ref = False
+            for y, (q, lbl) in zip(ys, own_quantities):
+                ru = by.get((f"clock.omega_{q}", hb))
+                rf = by.get((f"clock.omegaF_{q}", hb))
+                if ru and np.isfinite(ru["estimate"]):
+                    ax.errorbar(
+                        ru["estimate"], y + off, xerr=_yerr(ru), fmt="o", color=_COLOR_PRIMARY,
+                        ms=5.4, elinewidth=1.4, capsize=2.8, label="Fed UA ($\\Omega_U$)" if y == ys[0] else None, zorder=4,
+                    )
+                    if ru.get("reference") and ru["reference"].get("value") is not None:
+                        has_ref = True
+                        rerr = _ref_err(ru["reference"])
+                        if rerr is not None:
+                            ax.errorbar(ru["reference"]["value"], y + off + 0.16, xerr=rerr, fmt="D",
+                                        color=_COLOR_REF, ms=3.8, elinewidth=1.0, capsize=2.0, zorder=3)
+                        else:
+                            ax.plot(ru["reference"]["value"], y + off + 0.16, "D", color=_COLOR_REF, ms=3.8, zorder=3)
+                if rf and np.isfinite(rf["estimate"]):
+                    ax.errorbar(
+                        rf["estimate"], y - off, xerr=_yerr(rf), fmt="s", color=_COLOR_CONTRAST,
+                        ms=4.8, elinewidth=1.4, capsize=2.8, label="Recipient FHR ($\\Omega_F$)" if y == ys[0] else None, zorder=4,
+                    )
+            ax.axvline(0.0, color=_COLOR_ZERO, lw=0.8, zorder=1)
+            ax.axvline(1.0, color=_COLOR_ZERO, ls="--", lw=0.7, zorder=1)
+            ax.set_yticks(ys, [lbl for _, lbl in own_quantities])
+            ax.set_ylim(-0.6, len(own_quantities) - 0.35)
+            ax.set_xlabel("Clock ownership (excess Pearson $r$)")
+            ax.grid(axis="x", zorder=0)
+            _panel_title(ax, "Clock ownership: fed UA vs. recipient FHR", subtitle=f"{hb} block")
+            handles, _ = ax.get_legend_handles_labels()
+            if has_ref:
+                handles.append(Line2D([0], [0], marker="D", color=_COLOR_REF, lw=1.0, ms=4, label="Ref: ckpt 369 ($\\Omega_U$)"))
+            ax.legend(handles=handles, loc="lower right")
+            save(fig, "clock_ownership.png")
+
+        # ------------------------------------------------------------------ 8. Donor-clock curve
+        c_dc = curves.get(f"clock.donor_clock.{hb}")
+        if c_dc:
+            fig, ax = plt.subplots(figsize=(6.4, 3.5))
+            draw_curve(ax, c_dc, vline0=True)
+            ax.axvspan(16.0, 48.0, color=_COLOR_DIP_SHADE, alpha=0.45, zorder=0, label="Dip window (16–48 s)")
+            ax.set_xlabel("Time after donor contraction onset (s)")
+            ax.set_ylabel("Forecast gain (nats / cell)")
+            _panel_title(ax, "Forecast gain on donor's contraction clock", subtitle=f"{hb} block")
+            dip_r = by.get(("clock.dip", hb))
+            if dip_r and np.isfinite(dip_r["estimate"]):
+                ax.text(
+                    0.98, 0.08, f"Donor dip (16–48 s): {_fmt_short(dip_r['estimate'])} nats/cell",
+                    transform=ax.transAxes, ha="right", va="bottom", fontsize=7.5, color=_COLOR_CONTRAST,
+                    bbox={"boxstyle": "round,pad=0.3", "fc": "white", "ec": _COLOR_GRID},
+                )
+            lo_y, hi_y = ax.get_ylim()
+            ax.set_ylim(lo_y, hi_y + 0.22 * max(hi_y - lo_y, 1e-6))
+            ax.legend(loc="upper right")
+            save(fig, "clock_donor_clock.png")
+
+        # ------------------------------------------------------------------ 9. Event-locked curves
+        for name, title, ylabel in (
+            ("events.gain", "Forecast gain locked on contraction onset", "Forecast gain (nats / cell)"),
+            ("events.gate", "Posterior event gate locked on contraction onset", "Event gate $g_t$"),
+            ("events.kl", "Source-conditioned KL locked on contraction onset", "KL (nats / anchor)"),
+        ):
+            c_ev = curves.get(f"{name}.{hb}")
+            if c_ev:
+                fig, ax = plt.subplots(figsize=(6.4, 3.5))
+                draw_curve(ax, c_ev, shade=(0.0, 60.0), shade_label=rw_label, vline0=True)
+                ax.set_xlabel("Time after contraction onset (s)")
+                ax.set_ylabel(ylabel)
+                _panel_title(ax, title, subtitle=f"{hb} block")
+                if name == "events.gain":
+                    pk_r = by.get(("events.peak", hb))
+                    if pk_r and np.isfinite(pk_r["estimate"]):
+                        ax.axvline(pk_r["estimate"], color=_COLOR_PRIMARY, ls=":", lw=1.0, zorder=2)
+                        ax.text(
+                            0.98, 0.94, f"Peak (0–60 s): {pk_r['estimate']:.1f} s",
+                            transform=ax.transAxes, ha="right", va="top", fontsize=7.5, color=_COLOR_PRIMARY,
+                            bbox={"boxstyle": "round,pad=0.3", "fc": "white", "ec": _COLOR_GRID},
+                        )
+                save(fig, name.replace(".", "_") + ".png")
+
+        # ------------------------------------------------------------------ 10. First-opening latency CDF (NEW)
+        c_fo = curves.get(f"events.first_open_cdf.{hb}")
+        if c_fo:
+            fig, ax = plt.subplots(figsize=(6.4, 3.4))
+            draw_curve(ax, c_fo, shade=(0.0, 60.0), shade_label=rw_label)
+            ax.axhline(0.5, color=_COLOR_ZERO, ls="--", lw=0.8, zorder=1)
+            ax.set_ylim(-0.03, 1.05)
+            ax.set_xlabel("Time after contraction onset (s)")
+            ax.set_ylabel("Cumulative share opened")
+            _panel_title(ax, "Gate first-opening cumulative incidence", subtitle=f"{hb} block")
+            fo_r, no_r = by.get(("events.first_open", hb)), by.get(("events.never_open", hb))
+            notes = []
+            if fo_r and np.isfinite(fo_r["estimate"]):
+                notes.append(f"Median: {fo_r['estimate']:.1f} s")
+            if no_r and np.isfinite(no_r["estimate"]):
+                notes.append(f"Never open: {100 * no_r['estimate']:.1f}%")
+            if notes:
+                ax.text(
+                    0.98, 0.10, "  |  ".join(notes), transform=ax.transAxes,
+                    ha="right", va="bottom", fontsize=7.5, color=_COLOR_INK,
+                    bbox={"boxstyle": "round,pad=0.3", "fc": "white", "ec": _COLOR_GRID},
+                )
+            save(fig, "events_first_open.png")
+
+        # ------------------------------------------------------------------ 11. Groups by clinical class
+        cl_rows = [
+            r for r in rows
+            if r["step"] == "groups" and r["block"] in CLASSES and r["id"].split(".")[1] in ("sg", "gate_open")
+        ]
+        if cl_rows:
+            fig, axs = plt.subplots(1, 2, figsize=(8.8, 3.6))
+            panels = [
+                (axs[0], "sg", "Specific gain (nats / cell)", "Specific UA gain by clinical class", "a"),
+                (axs[1], "gate_open", f"Share with gate $\\geq {GATE_OPEN:g}$", "Gate-open share by clinical class", "b"),
+            ]
+            for ax, q, yl, title, letter in panels:
+                ordered = [by.get((f"groups.{q}.{c}", c)) for c in _CLASS_ORDER]
+                keep = [(c, r) for c, r in zip(_CLASS_ORDER, ordered) if r is not None and np.isfinite(r["estimate"])]
+                xs = np.arange(len(keep))
+                for k, (c, r) in enumerate(keep):
+                    clr = _CLASS_COLORS[c]
+                    ax.errorbar(
+                        k, r["estimate"], yerr=_yerr(r), fmt="o", color=clr, ms=6.0,
+                        elinewidth=1.6, capsize=3.5, capthick=1.2, zorder=4,
+                    )
+                ax.axhline(0.0, color=_COLOR_ZERO, lw=0.7, zorder=1)
+                ax.set_xticks(xs, [f"{_CLASS_LABELS[c]}\n($n={r.get('n_guids', '?')}$)" for c, r in keep])
+                ax.set_ylabel(yl)
+                ax.grid(axis="y", zorder=0)
+                _panel_title(ax, title, letter=letter)
+            save(fig, "groups_class.png")
+
+        # ------------------------------------------------------------------ 12. Time-to-delivery & contrasts (NEW)
+        # Order bins furthest-from-delivery on the left to closest-to-delivery on the right
+        # so time flows left -> right toward delivery (matching the rest of the eval pipeline).
+        ttd_bins = list(reversed(BIN_NAMES))
+        ttd_rows = [by.get((f"groups.sg.{bn.replace(' ', '')}", "all")) for bn in ttd_bins]
+        contrast_specs = [
+            ("groups.sg.hie-healthy_bg", "HIE − Healthy (BG)", _CLASS_COLORS["hie"]),
+            ("groups.sg.acidosis-healthy_bg", "Acidosis − Healthy (BG)", _CLASS_COLORS["acidosis"]),
+            ("groups.sg.hie-acidosis", "HIE − Acidosis", _COLOR_PRIMARY),
+            ("groups.sg.healthy_bg-healthy_no_bg", "Placebo: Healthy BG − no BG", _COLOR_NULL),
+        ]
+        contrast_entries = [(by.get((i, "contrast")), lbl, clr, None) for i, lbl, clr in contrast_specs]
+        has_ttd = any(r is not None and np.isfinite(r["estimate"]) for r in ttd_rows)
+        has_con = any(e[0] is not None and np.isfinite(e[0]["estimate"]) for e in contrast_entries)
+        if has_ttd or has_con:
+            ncols = int(has_ttd) + int(has_con)
+            fig, axs = plt.subplots(1, ncols, figsize=(5.0 * ncols + 0.6, 3.5))
+            ax_list = [axs] if ncols == 1 else list(axs)
+            idx_ax = 0
+            if has_ttd:
+                ax = ax_list[idx_ax]
+                idx_ax += 1
+                keep_t = [(bn, r) for bn, r in zip(ttd_bins, ttd_rows) if r is not None and np.isfinite(r["estimate"])]
+                xs = np.arange(len(keep_t))
+                ys_t = [r["estimate"] for _, r in keep_t]
+                ax.plot(xs, ys_t, color=_COLOR_PRIMARY, lw=1.8, zorder=3)
+                for k, (_bn, r) in enumerate(keep_t):
+                    ax.errorbar(k, r["estimate"], yerr=_yerr(r), fmt="o", color=_COLOR_PRIMARY,
+                                ms=5.2, elinewidth=1.4, capsize=3.0, zorder=4)
+                ax.axhline(0.0, color=_COLOR_ZERO, lw=0.7, zorder=1)
+                ax.set_xticks(xs, [f"{bn}\n($n={r.get('n_guids', '?')}$)" for bn, r in keep_t])
+                ax.set_ylabel("Specific gain (nats / cell)")
+                ax.set_xlabel("Time before delivery")
+                ax.grid(axis="y", zorder=0)
+                _panel_title(ax, "Specific gain vs. time to delivery", letter="a" if ncols == 2 else None)
+            if has_con:
+                ax = ax_list[idx_ax]
+                draw_hforest(ax, contrast_entries, "Specific gain difference (nats / cell)", vlines=(0.0,), show_ref=False)
+                _panel_title(ax, "Within-mode class contrasts", letter="b" if ncols == 2 else None)
+            save(fig, "groups_ttd_contrasts.png")
+
+        # ------------------------------------------------------------------ 13. IRF figures
+        c_irf = curves.get(f"irf.open_by_channel.{hb}")
+        if c_irf:
+            fig, ax = plt.subplots(figsize=(6.4, 3.4))
+            draw_curve(ax, c_irf, markers=True)
+            ax.set_xlabel("IRF head channel index")
+            ax.set_ylabel("Share of anchors with open gate")
+            _panel_title(ax, "IRF gate-open share by channel", subtitle=f"{hb} block")
+            save(fig, "irf_open_by_channel.png")
+
+        plant_err = [by.get((f"irf.plant_err_{int(STEP_S * s)}s", hb)) for s in PLANT_STEPS]
+        plant_op = [by.get((f"irf.plant_open_{int(STEP_S * s)}s", hb)) for s in PLANT_STEPS]
+        if any(r is not None and np.isfinite(r["estimate"]) for r in plant_err):
+            fig, axs = plt.subplots(1, 2, figsize=(9.0, 3.4))
+            delays_s = [int(STEP_S * s) for s in PLANT_STEPS]
+            for d_s, r_e, r_o in zip(delays_s, plant_err, plant_op):
+                if r_e and np.isfinite(r_e["estimate"]):
+                    axs[0].errorbar(d_s, r_e["estimate"], yerr=_yerr(r_e), fmt="o", color=_COLOR_PRIMARY,
+                                    ms=5.2, elinewidth=1.4, capsize=3.0, zorder=4)
+                if r_o and np.isfinite(r_o["estimate"]):
+                    axs[1].errorbar(d_s, r_o["estimate"], yerr=_yerr(r_o), fmt="o", color=_COLOR_TEAL,
+                                    ms=5.2, elinewidth=1.4, capsize=3.0, zorder=4)
+            axs[0].axhline(0.0, color=_COLOR_ZERO, ls="--", lw=0.8)
+            axs[0].set_xticks(delays_s)
+            axs[0].set_xlim(min(delays_s) - 4, max(delays_s) + 4)
+            axs[0].set_xlabel("Planted delay (s)")
+            axs[0].set_ylabel("Delay error: read − planted (s)")
+            axs[0].grid(axis="y", zorder=0)
+            _panel_title(axs[0], "Planted-delay recovery error", letter="a", subtitle=f"{hb} block")
+            axs[1].set_xticks(delays_s)
+            axs[1].set_xlim(min(delays_s) - 4, max(delays_s) + 4)
+            axs[1].set_ylim(-0.05, 1.05)
+            axs[1].set_xlabel("Planted delay (s)")
+            axs[1].set_ylabel("Gate-open share")
+            axs[1].grid(axis="y", zorder=0)
+            _panel_title(axs[1], "Gate sensitivity to planted response", letter="b", subtitle=f"{hb} block")
+            save(fig, "irf_planted.png")
+
+        # ------------------------------------------------------------------ 14. Raw peak-locked (fixed clipping!)
+        if "raw.fhr.all" in curves:
+            fig, axs = plt.subplots(2, 1, figsize=(6.6, 5.0), sharex=True)
+            draw_curve(axs[0], curves["raw.fhr.all"], vline0=True)
+            draw_curve(axs[1], curves["raw.ua.all"], vline0=True)
+            axs[0].set_xlabel("")
+            axs[0].set_ylabel("$\\Delta$FHR vs. median\n(bpm)")
+            axs[1].set_xlabel("Time after contraction UA peak (s)")
+            axs[1].set_ylabel("UA level\n(toco units)")
+            _panel_title(axs[0], "Raw FHR around contraction UA peak", letter="a", subtitle="all recordings")
+            _panel_title(axs[1], "Raw UA waveform", letter="b", subtitle="all recordings")
+            nad_r, dep_r = by.get(("raw.nadir", "all")), by.get(("raw.depth", "all"))
+            if nad_r and dep_r and np.isfinite(nad_r["estimate"]) and np.isfinite(dep_r["estimate"]):
+                axs[0].plot(nad_r["estimate"], dep_r["estimate"], "o", color=_COLOR_CONTRAST, ms=5.5, zorder=5)
+                axs[0].axvline(nad_r["estimate"], color=_COLOR_CONTRAST, ls=":", lw=0.9, zorder=2)
+                axs[0].text(
+                    0.98, 0.10, f"Nadir: {nad_r['estimate']:.1f} s ({dep_r['estimate']:.1f} bpm)",
+                    transform=axs[0].transAxes, ha="right", va="bottom", fontsize=7.5, color=_COLOR_CONTRAST,
+                    bbox={"boxstyle": "round,pad=0.3", "fc": "white", "ec": _COLOR_GRID},
+                )
+            save(fig, "raw_peak_locked.png", footer="Model-free raw traces (4-s step means) aligned to detected contraction peaks.", bottom=0.045)
     return made
 
 
@@ -836,9 +1574,17 @@ def _build(out, info):
         "steps_run": sorted(steps), "steps_skipped": info.get("skipped", {}), "notes": info.get("notes", [])}), indent=1))
     if steps:
         guid_table(steps, out / "guid_table.csv")
-    made = figures(C, R, out, hb)
+    made = figures(C, R, out, hb, info=info)
     by = {(r["id"], r["block"]): r for r in R}
     sk = info.get("skipped", {})
+    rw_meta = info.get("reward_window") or {}
+    rw_desc = (
+        "Reward window = anchors 0-60 s after a contraction onset of the model's contraction detector "
+        "(active in this checkpoint's training objective)."
+        if rw_meta.get("objective_active", True)
+        else "Post-onset evaluation window = anchors 0-60 s after a contraction onset of the model's contraction "
+             "detector (fixed across checkpoints for comparability; this checkpoint trained without an objective reward window)."
+    )
     L = [f"# Lag analysis: {Path(info.get('checkpoint', {}).get('path', '?')).name}", "",
          "## How to read this folder", "",
          "- `LAG_ANALYSIS.md` (this file): one section per step with a table, the definitions and how to read them.",
@@ -853,13 +1599,16 @@ def _build(out, info):
          f"- Steps in this folder: {', '.join(f'`{k}`' for k in steps) or 'none'}. Not run: "
          + ("; ".join(f"`{k}` ({v})" for k, v in sk.items()) or "none") + ".",
          "- Unit of analysis: the recording (GUID). A GUID value is the mean over the recording's segments of the segment mean over "
-         "eligible anchors. An estimate is the equal-weight mean of the subgroup means (subgroup = shard name). Intervals: 95 % "
-         f"percentile GUID-cluster bootstrap, {N_BOOT} draws, stratified by subgroup. The lag study used BCa intervals and a two-way "
-         "bootstrap for donor rows, so its intervals are a little wider.",
-         "- Units: gains in nats per valid scored forecast cell; KL in nats per anchor; lags in steps of 4 s; times in seconds.",
+         "eligible anchors (enforcing the model's `coverage_floor`). An estimate is the equal-weight mean of the subgroup means "
+         "(subgroup = shard name). Intervals: 95 % percentile GUID-cluster bootstrap, "
+         f"{N_BOOT} draws, stratified by subgroup. The lag study used BCa intervals and a two-way bootstrap for donor rows, so its intervals are a little wider.",
+         "- Units & estimator: gains are expected log-likelihood differences $\\mathbb{E}[\\log p_{\\mathrm{full}}] - \\mathbb{E}[\\log p_{\\mathrm{base}}]$ "
+         "in nats per valid scored forecast cell (matching the ELBO reconstruction term; note that `eval/run.py` reports the "
+         "$\\operatorname{logsumexp}$ marginal $\\log\\mathbb{E}[p]$ summed per anchor). KL is in nats per anchor; lags in steps of 4 s; times in seconds.",
          f"- {CLOCK}",
          "- Arms: own UA (matched); surA = UA of another recording of the same subgroup; surB = UA of the same recording at least "
-         "40 min away; zeroed UA. Reward window = anchors 0-60 s after a contraction onset of the model's contraction detector.",
+         f"40 min away; zeroed UA. {rw_desc} Contractions are detected under strict `up_valid` (matching `eval/run.py`) so checkpoints "
+         "evaluated on the same shards share one contraction population.",
          f"- Blocks: `adverse` = recordings of the classes acidosis and HIE; `healthy` = healthy_bg and healthy_no_bg; `all`. "
          f"Headline block of this run: `{hb}`.",
          f"- Reference column = \"reference: checkpoint 369, lag study\" (`{REF_SOURCE}`), given as provenance. \"covers\" means "

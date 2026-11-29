@@ -301,7 +301,7 @@ def _write_per_head_figure(profile: np.ndarray, frame: pd.DataFrame, directory: 
         means = [float(frame[name].mean()) for name in share_columns]
         ax.bar(
             range(len(share_columns)), means, color=figures.COLOR_BLUE,
-            edgecolor=figures.COLOR_BLACK, linewidth=0.4,
+            edgecolor=figures.COLOR_BLACK, linewidth=figures.HISTOGRAM_EDGE_WIDTH,
         )
         ax.set_title("Mean per-head share of $K_t$")
         ax.set_xlabel("Head $m$")

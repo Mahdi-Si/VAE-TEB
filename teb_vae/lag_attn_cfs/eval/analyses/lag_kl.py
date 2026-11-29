@@ -724,6 +724,19 @@ def build_profile_figure(
         xlabel=figures.COEFFICIENT_LAG_AXIS_LABEL,
         ylabel="nats per anchor",
     )
+    # Distinct line styles keep coincident profiles visible when no anchor is truncated.
+    _profile_styles = {
+        "raw": ("-", 1.45, 2.2),
+        "support-corrected": ("--", 1.25, 2.4),
+        "untruncated": (":", 1.35, 2.6),
+    }
+    for line in axis.get_lines():
+        spec = _profile_styles.get(line.get_label())
+        if spec is not None:
+            ls, lw, zo = spec
+            line.set_linestyle(ls)
+            line.set_linewidth(lw)
+            line.set_zorder(zo)
     for key, colour, label in (
         ("kl_argmax_lag_step", figures.COLOR_BLUE, "raw argmax"),
         ("kl_argmax_lag_step_support_corrected", figures.COLOR_ORANGE, "corrected argmax"),
@@ -733,10 +746,10 @@ def build_profile_figure(
             continue
         axis.axvline(
             float(lag_compensated_seconds(int(argmax), delay_steps=delay_steps)),
-            color=colour, linestyle="--", linewidth=figures.LINE_REGULAR, label=label,
+            color=colour, linestyle="-.", linewidth=figures.LINE_REGULAR, label=label,
         )
     if axis.get_legend_handles_labels()[0]:
-        axis.legend(fontsize=figures.FONT_SMALL, loc="best", ncol=2)
+        axis.legend(fontsize=figures.FONT_SMALL, loc="best", ncol=2, frameon=False)
 
     figures.multi_line_panel(
         axes[0, 1], seconds, profile_column(profile, "anchor_count", n_lags)[None, :],

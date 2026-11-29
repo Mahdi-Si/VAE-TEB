@@ -786,7 +786,7 @@ def _draw_shares(ax: Any, summary: pd.DataFrame, cohorts: Sequence[str]) -> None
             if not np.isfinite(width):
                 width = 0.0
             ax.barh(row, width, left=left, height=0.62, color=colors[key],
-                    edgecolor=figures.COLOR_BLACK, linewidth=figures.LINE_HAIRLINE,
+                    edgecolor=figures.COLOR_BLACK, linewidth=figures.HISTOGRAM_EDGE_WIDTH,
                     label=POPULATION_LABELS[key] if row == 0 else None)
             if key == "detected" and width > 0:
                 ax.text(1.02, row, f"{100 * width:.1f}%", ha="left", va="center", clip_on=False,
@@ -819,7 +819,7 @@ def _draw_peaks(ax: Any, peaks: pd.DataFrame, cohorts: Sequence[str], n_visible:
         part = peaks[peaks["cohort"] == cohort].set_index("lag_index").reindex(lags)
         ax.bar(lags + (position - (len(classes) - 1) / 2.0) * width,
                100.0 * part["share_of_detected"].fillna(0.0).to_numpy(), width=width,
-               color=colors[cohort], edgecolor=figures.COLOR_BLACK, linewidth=figures.LINE_HAIRLINE,
+               color=colors[cohort], edgecolor=figures.COLOR_BLACK, linewidth=figures.HISTOGRAM_EDGE_WIDTH,
                label=_cohort_label(cohort))
     seconds = peaks.drop_duplicates("lag_index").set_index("lag_index")["lag_s"]
     step = max(1, int(np.ceil(len(lags) / 12)))
@@ -867,7 +867,7 @@ def _draw_contrast(ax: Any, per_guid: pd.DataFrame, contrast: pd.DataFrame, coho
             continue
         row = rows.loc[cohort]
         ax.bar(position, row["mean_difference"], width=0.6, color=colors[cohort], alpha=0.85,
-               edgecolor=figures.COLOR_BLACK, linewidth=figures.LINE_THIN)
+               edgecolor=figures.COLOR_BLACK, linewidth=figures.HISTOGRAM_EDGE_WIDTH)
         if np.isfinite(row["ci_lo"]) and np.isfinite(row["ci_hi"]):
             ax.errorbar(position, row["mean_difference"],
                         yerr=[[row["mean_difference"] - row["ci_lo"]], [row["ci_hi"] - row["mean_difference"]]],

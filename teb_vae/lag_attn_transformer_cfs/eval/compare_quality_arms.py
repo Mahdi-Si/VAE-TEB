@@ -173,7 +173,7 @@ def join_arms(masked: pd.DataFrame, control: pd.DataFrame, event_window_s: float
     joined["quality"] = np.where(clean, "clean", np.where(joined["ua_key_open"] < 0.5, "bad_ua",
                                                           "other"))
     age = joined[AGE_COLUMN] if AGE_COLUMN in joined.columns else pd.Series(np.nan, joined.index)
-    joined["timing"] = np.where(age.notna() & (age <= event_window_s), "event", "quiet")
+    joined["timing"] = np.where(age.notna() & (age >= 0.0) & (age <= event_window_s), "event", "quiet")
     return joined
 
 
@@ -201,7 +201,8 @@ def summarise(joined: pd.DataFrame, resamples: int, seed: int) -> List[Dict[str,
     """
     rng = np.random.default_rng(seed)
     rows: List[Dict[str, Any]] = []
-    for quality in ("clean", "bad_ua", "all"):
+    qualities = ("clean", "bad_ua", "other", "all") if (joined["quality"] == "other").any() else ("clean", "bad_ua", "all")
+    for quality in qualities:
         for timing in ("event", "quiet", "any"):
             part = joined
             if quality != "all":
@@ -219,9 +220,10 @@ def summarise(joined: pd.DataFrame, resamples: int, seed: int) -> List[Dict[str,
                     row[f"{metric}_masked"] = _bootstrap(masked.to_numpy(), resamples, rng)
                     row[f"{metric}_control"] = _bootstrap(control.to_numpy(), resamples, rng)
                     diff = (masked - control).to_numpy()
+                    fin_diff = diff[np.isfinite(diff)]
                     row[f"{metric}_diff"] = dict(
                         _bootstrap(diff, resamples, rng),
-                        positive_share=float(np.mean(diff > 0)) if diff.size else float("nan"))
+                        positive_share=float(np.mean(fin_diff > 0)) if fin_diff.size else float("nan"))
                 row["kld_per_t_masked_max_abs"] = float(part["kld_per_t_masked"].abs().max())
             rows.append(row)
     return rows
@@ -251,7 +253,16 @@ def _fmt(stat: Mapping[str, Any]) -> str:
 
 
 def write_markdown(path: Path, report: Mapping[str, Any]) -> None:
-    """Write the strata as a Markdown table, the arms' switches above it."""
+    """Write the strata as Markdown tables, with the arms' switches above them.
+
+    Includes both the primary ``mc_pred_gap`` / KL comparison and a secondary table covering
+    ``mean_pred_gap``, base/full NLL blocks, and ``max |KL_masked|`` (which checks that masked KL
+    is identically zero on ``bad_ua`` anchors).
+
+    Args:
+        path: Destination Markdown file path.
+        report: Summary dict built by :func:`main`.
+    """
     lines = ["# Quality-mask arms: masked against control", "",
              f"Joined anchors: {report['n_joined_anchors']}; recordings: "
              f"{report['n_joined_recordings']}. Means over recordings, 95% bootstrap intervals.", ""]
@@ -270,6 +281,21 @@ def write_markdown(path: Path, report: Mapping[str, Any]) -> None:
             f"{_fmt(row['mc_pred_gap_masked'])} | {_fmt(row['mc_pred_gap_control'])} | "
             f"{_fmt(diff)} ({diff['positive_share']:.2f}) | {_fmt(row['kld_per_t_masked'])} | "
             f"{_fmt(row['kld_per_t_control'])} | {_fmt(row['kld_per_t_diff'])} |")
+    lines += [
+        "", "## Mean-decoded gap, block NLLs, and masked KL check", "",
+        "| quality | timing | mean_pred_gap diff | mc_nll_full diff | mc_nll_base diff | max \\|KL masked\\| |",
+        "|---|---|---|---|---|---|",
+    ]
+    for row in report["strata"]:
+        if not row["n_anchors"]:
+            lines.append(f"| {row['quality']} | {row['timing']} | | | | |")
+            continue
+        max_kl = row.get("kld_per_t_masked_max_abs", float("nan"))
+        max_kl_txt = f"{max_kl:.3e}" if np.isfinite(max_kl) else "n/a"
+        lines.append(
+            f"| {row['quality']} | {row['timing']} | {_fmt(row['mean_pred_gap_diff'])} | "
+            f"{_fmt(row['mc_nll_full_block_diff'])} | {_fmt(row['mc_nll_base_block_diff'])} | {max_kl_txt} |"
+        )
     if report["by_class"]:
         lines += ["", "## Clean anchors by clinical class", "",
                   "| class | recordings | mc_pred_gap diff | KL diff |", "|---|---|---|---|"]

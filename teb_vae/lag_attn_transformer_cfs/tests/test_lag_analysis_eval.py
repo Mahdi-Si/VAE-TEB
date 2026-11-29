@@ -168,16 +168,117 @@ def test_the_weighted_median_is_the_midpoint_and_empty_draws_give_nan():
 
 def test_peak_and_w50_give_nan_for_a_draw_without_data_and_no_nan_offset():
     x = np.arange(5.0)
-    Y = np.array([[np.nan] * 5, [0.0, 1.0, 3.0, 1.0, 0.0], [np.nan, 1.0, 3.0, np.nan, 0.0], [0.0, 1.0, 2.0, 3.0, 4.0]])
+    Y = np.array([
+        [np.nan] * 5,
+        [0.0, 1.0, 3.0, 1.0, 0.0],
+        [np.nan, 1.0, 3.0, np.nan, 0.0],
+        [0.0, 1.0, 2.0, 3.0, 4.0],
+        [5.0, 3.0, 2.0, 1.0, 0.0],
+    ])
 
     loc, height = report.parabolic_peak(Y, x)
 
     assert np.isnan(loc[0]) and np.isnan(height[0])
     assert loc[1] == 2.0 and height[1] == 3.0
     assert loc[2] == 2.0 and height[2] == 3.0                # a NaN neighbour: the bin itself, not NaN
-    assert loc[3] == 3.0 and height[3] == 3.0                # maximum at the edge: no parabola opens downwards
-    w = report.w50(np.array([[np.nan, np.nan], [0.8, 0.2], [0.9, 0.8]]), np.array([4.0, 8.0]))
-    assert np.isnan(w[0]) and w[1] == 6.0 and w[2] == 8.0
+    assert loc[3] == 4.0 and height[3] == 4.0                # true right-edge maximum preserved
+    assert loc[4] == 0.0 and height[4] == 5.0                # true left-edge maximum preserved
+    w = report.w50(
+        np.array([[np.nan, np.nan, np.nan], [0.8, 0.2, 0.1], [0.9, 0.8, 0.7], [0.8, np.nan, 0.2], [0.8, 0.5, 0.1]]),
+        np.array([4.0, 8.0, 12.0]),
+    )
+    assert np.isnan(w[0]) and w[1] == 6.0 and w[2] == 12.0 and w[3] == 8.0 and w[4] == 8.0
+
+
+def test_wquantile_and_positive_denominator_ratio_behave_honestly():
+    v = np.array([1.0, 2.0, 3.0, 4.0, np.nan])
+    W = np.array([[1, 1, 1, 1, 1], [0, 0, 0, 0, 1]], float)
+    q25 = report.wquantile(v, W, 0.25)
+    q50 = report.wquantile(v, W, 0.50)
+    q75 = report.wquantile(v, W, 0.75)
+    assert q25[0] == pytest.approx(1.5) and q50[0] == pytest.approx(2.5) and q75[0] == pytest.approx(3.5)
+    assert np.isnan(q25[1]) and np.isnan(q50[1]) and np.isnan(q75[1])
+
+    # Positive-denominator masking suppresses meaningless ratios when the baseline gain is <= 0.
+    view = report.View(
+        {"guid": np.array(["g0", "g1", "g2", "g3"]), "subgroup": np.array(["healthy_bg_cs"] * 4)},
+        seed=0,
+    )
+    num = np.array([0.2, 0.2, -0.1, -0.1])
+    den = np.array([-0.5, -0.5, -0.5, -0.5])
+    draws = view.ratio(num, den, positive_den=True)
+    assert np.isnan(draws).all()
+
+
+def test_stats_events_normalises_first_open_per_recording():
+    """A recording with 100 contractions must not outvote two recordings with 1 contraction each."""
+    fo_bins = 8
+    hist = np.zeros((3, 2, fo_bins), dtype=np.float64)
+    hist[0, 0, 0] = 100.0   # g0 opens immediately (bin 0), 100 contractions
+    hist[1, 0, 6] = 1.0     # g1 opens at bin 6, 1 contraction
+    hist[2, 0, 6] = 1.0     # g2 opens at bin 6, 1 contraction
+    hist[:, 1, 2] = 5.0
+    fo_n = np.array(
+        [[[100, 100, 0], [5, 5, 0]], [[1, 1, 0], [5, 5, 0]], [[1, 1, 0], [5, 5, 0]]],
+        dtype=np.float64,
+    )
+    n_ages = len(report.AGES)
+    d = {
+        "guid": np.array(["g0", "g1", "g2"]),
+        "subgroup": np.array(["healthy_bg_cs", "healthy_bg_cs", "healthy_bg_cs"]),
+        "e_ev": np.full((3, 2), 10.0),
+        "e_s": np.zeros((3, 2, 6, n_ages)),
+        "e_n": np.ones((3, 2, 2, n_ages)),
+        "fo_hist": hist,
+        "fo_n": fo_n,
+    }
+    rows, curves = report.Rows(), {}
+    report.stats_events(d, rows, curves)
+    by_id = {(r["id"], r["block"]): r for r in rows}
+    # Equal per-recording weighting (1/3 at bin 0, 2/3 at bin 6) places the median inside bin 6 (> 24 s),
+    # whereas raw contraction-count weighting would place it at ~2 s in bin 0.
+    fo_est = by_id[("events.first_open", "all")]["estimate"]
+    assert fo_est is not None and fo_est >= 24.0
+    assert "events.first_open_cdf.all" in curves
+
+
+def test_figures_emit_new_diagnostic_panels_cleanly(tmp_path):
+    """Verify the newly added kappa, first-opening, groups contrasts, and IRF planted figures."""
+    def row(sid, est, ci, *, block="all", ref=None, n=12):
+        return {
+            "id": sid, "step": sid.split(".")[0], "block": block, "estimate": est,
+            "ci95": ci, "reference": ref, "n_guids": n,
+        }
+
+    def mk_curve(x, y_2d, xlab, ylab, series):
+        draws = np.stack([y_2d + d * 0.01 for d in np.linspace(-1.0, 1.0, 10)], axis=0)
+        return report.curve(x, draws, xlab, ylab, series)
+
+    rows = [
+        row("clamp.pos", 0.3, [0.1, 0.5], ref=0.0),
+        row("shift.kappa_h0", 0.85, [0.72, 0.95], ref=0.0),
+        row("shift.kappa_h1", 0.42, [0.25, 0.60], ref=0.0),
+        row("groups.sg.>4h", 0.05, [0.01, 0.09], block="all"),
+        row("groups.sg.2-4h", 0.08, [0.03, 0.13], block="all"),
+        row("groups.sg.1-2h", 0.11, [0.05, 0.17], block="all"),
+        row("groups.sg.0-1h", 0.14, [0.07, 0.21], block="all"),
+        row("groups.sg.hie-healthy_bg", -0.05, [-0.12, 0.02], block="contrast"),
+        row("groups.sg.acidosis-healthy_bg", 0.01, [-0.04, 0.06], block="contrast"),
+        row("events.first_open", 12.0, [8.0, 18.0], ref=0.0),
+        row("events.never_open", 0.15, [0.08, 0.24], ref=0.0),
+        *[row(f"irf.plant_err_{int(report.STEP_S * s)}s", 1.5, [-1.0, 4.0]) for s in report.PLANT_STEPS],
+        *[row(f"irf.plant_open_{int(report.STEP_S * s)}s", 0.75, [0.60, 0.88]) for s in report.PLANT_STEPS],
+    ]
+    fo_x = np.arange(1, 9, dtype=float) * 4.0
+    curves = {
+        "events.first_open_cdf.all": mk_curve(
+            fo_x, np.column_stack([np.linspace(0.1, 0.85, 8), np.linspace(0.05, 0.30, 8)]),
+            "s after onset", "cumulative share opened", ["own onsets", "donor onsets (sham)"],
+        ),
+    }
+    made = report.figures(curves, rows, tmp_path, "all")
+    for name in ("shift_kappa.png", "events_first_open.png", "groups_ttd_contrasts.png", "irf_planted.png"):
+        assert name in made and (tmp_path / "figures" / name).exists(), name
 
 
 def test_figures_draw_an_interval_that_misses_its_estimate_and_skip_a_missing_one(tmp_path):

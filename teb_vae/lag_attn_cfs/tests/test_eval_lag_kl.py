@@ -358,19 +358,19 @@ def test_the_profile_figure_draws_against_the_coefficient_time_axis() -> None:
 
     figure = lag_kl.build_profile_figure(profile, lag, delay_steps=0, n_lags=9)
     try:
-        drawn = _figure_lines(figure)["raw"]
+        lines_by_label = _figure_lines(figure)
+        drawn = lines_by_label["raw"]
         x_values = np.asarray(drawn.get_xdata(), dtype=float)
         label = figure.axes[0].get_xlabel()
-        n_curves = len(
-            [line for line in figure.axes[0].get_lines() if line.get_linestyle() == "-"]
-        )
+        profile_labels = {"raw", "support-corrected", "untruncated"}
+        n_curves = sum(name in lines_by_label for name in profile_labels)
     finally:
         plt.close(figure)
 
     assert np.allclose(x_values, seconds)
     assert label == lag_axis.COEFFICIENT_LAG_AXIS_LABEL
     # All three profiles are drawn, not two: at this geometry they lie on top of one another and
-    # that coincidence is the reading.
+    # distinct line styles keep that coincidence readable.
     assert n_curves == len(lag_kl.PROFILES)
 
 

@@ -11,7 +11,7 @@ import pytest
 import torch
 import yaml
 
-from teb_vae.lag_attn_transformer_cfs.eval import linear_baselines, run_quality_arms
+from teb_vae.lag_attn_transformer_cfs.eval import calibrate_irf_gate, linear_baselines, run_quality_arms
 
 
 def test_the_ridge_shrinks_the_weights_but_not_the_intercept() -> None:
@@ -75,3 +75,73 @@ def test_no_run_arg_path_starts_with_a_double_slash() -> None:
     paths = [value for value in run_quality_arms.RUN_ARGS.values() if isinstance(value, str)]
 
     assert not [path for path in paths if path.startswith("//")]
+
+
+def test_linear_baselines_rejects_irf_source_path() -> None:
+    """``linear_baselines`` must fail loudly on ``source_path='irf'`` rather than silently misreading."""
+    import types
+
+    fake_task = types.SimpleNamespace(orig_model=types.SimpleNamespace(source_path="irf"))
+    with pytest.raises(ValueError, match="source_path='irf'"):
+        linear_baselines.collect(
+            fake_task, loader=[], device=torch.device("cpu"), lags=4, anchor_subsample=1, max_batches=1
+        )
+
+
+def test_calibrate_irf_gate_skips_single_guid_batches_and_reports_filtered_channels() -> None:
+    """Single-GUID batches must not pollute ``z_own``, and ``n_channels`` reflects the filtered subset."""
+    import types
+    from teb_vae.lag_attn_rws.nets.geometry import TrimmedRawGeometry
+
+    class _FakeModel:
+        irf_channel_index = torch.tensor([0, 1, 2], dtype=torch.long)
+        coverage_floor = 0.0
+        geometry = TrimmedRawGeometry(raw_len=3, decimation=1, horizon=1, warmup=0)
+
+        def forecast_likelihood_kwargs(self):
+            # Mark only channels 0 and 2 as scored (channel 1 is unscored)
+            return {"cell_mask": torch.tensor([[True, False, True]])}
+
+        def _build_anchor_index(self, batch_size, device, offset, stride):
+            anchors = torch.tensor([[0, 1]], device=device).expand(batch_size, 2)
+            return anchors, torch.ones(batch_size, 2, dtype=torch.bool, device=device)
+
+        def scored_weight(self, w):
+            return w
+
+        def irf_source(self, features, ua, ua_ok, step_ok, anchors):
+            # Encode UA's batch value into z so we can prove batch0 (99.0) was skipped.
+            z = ua[:, :2, :1].expand(ua.shape[0], 2, 3)
+            return {"z": z, "ua_ok": torch.ones(ua.shape[0], 2, dtype=torch.bool)}
+
+    class _FakeTask:
+        orig_model = _FakeModel()
+
+        def transfer_batch_to_device(self, batch, device, idx):
+            return batch
+
+        def _build_raw_target(self, batch):
+            return batch.fhr_st, torch.ones(batch.fhr_st.shape[0], 3)
+
+        def _target_quality_weight(self, batch, weight):
+            return weight
+
+        def _build_irf_inputs(self, batch):
+            return batch.up_st, torch.ones(batch.up_st.shape[0], 3, dtype=torch.bool), torch.ones(batch.up_st.shape[0], 3, dtype=torch.bool)
+
+    batch0 = types.SimpleNamespace(
+        guid=["g0", "g0"],
+        fhr_st=torch.zeros(2, 3, 3),
+        up_st=torch.full((2, 3, 3), 99.0),
+    )
+    batch1 = types.SimpleNamespace(
+        guid=["g1", "g2"],
+        fhr_st=torch.zeros(2, 3, 3),
+        up_st=torch.tensor([[[1.0] * 3] * 3, [[2.0] * 3] * 3]),
+    )
+    z_own, z_wrong, n_ch = calibrate_irf_gate.collect(
+        _FakeTask(), [batch0, batch1], torch.device("cpu"), batches=4
+    )
+    assert n_ch == 2
+    assert z_own.size == 2 * 2 * 2  # only batch1 (2 rows * 2 anchors * 2 scored channels)
+    assert float(z_own.max()) <= 2.0 and float(z_wrong.max()) <= 2.0
