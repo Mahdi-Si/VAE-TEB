@@ -136,6 +136,27 @@ CLOCK_READOUTS: Tuple[ClockReadout, ...] = (
 #: The per-sample columns those readouts are reduced from, in the order the tables carry them.
 CLOCK_VALUE_COLUMNS: Tuple[str, ...] = tuple(readout.column for readout in CLOCK_READOUTS)
 
+#: Human-readable figure titles for canonical coupling and KL readout names.
+READOUT_DISPLAY_TITLES: Dict[str, str] = {
+    "pred_gap_mc_nats": "Forecast gain (MC marginalised)",
+    "pred_gap_mean_nats": "Forecast gain (mean-decoded)",
+    "pred_gap_train_path_nats": "Forecast gain (training path)",
+    "source_conditioned_kl_raw_nats": "Source-conditioned KL $K_t$",
+    "source_conditioned_kl_raw": "Source-conditioned KL $K_t$",
+}
+
+
+def display_readout_title(name: str) -> str:
+    """Return a clean human-readable figure title for a canonical readout name.
+
+    Args:
+        name: Canonical readout key (e.g. ``'pred_gap_mc_nats'``).
+
+    Returns:
+        Display title suitable for figure headings, falling back to ``name`` verbatim.
+    """
+    return READOUT_DISPLAY_TITLES.get(str(name), str(name))
+
 #: How far a recording's implied onset may vary across its own segments before it is reported
 #: inconsistent, in seconds. Both operands are stored ``float32`` at magnitudes around
 #: $4 \times 10^{4}$ s, whose representable spacing is about $4 \times 10^{-3}$ s, so an exact
@@ -787,6 +808,7 @@ __all__ = [
     "within_horizon_index",
     "build_cohort_block",
     "cohort_counts",
+    "display_readout_title",
     "labor_onset_readout",
     "ordered_groups",
     "per_recording_in_bins",

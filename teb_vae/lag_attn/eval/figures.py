@@ -293,10 +293,10 @@ STYLE_REFINEMENT = {
 #: Drawn on an axes that has no finite data, in place of an empty frame that reads as a bug.
 EMPTY_NOTE = "no finite values"
 
-#: Weight in points of the white gap between adjacent histogram and bar-chart bars: enough to
-#: separate two bins at print size, and drawn in the surface colour so it reads as space rather
-#: than as an outline.
-HISTOGRAM_EDGE_WIDTH = 0.6
+#: Weight in points of the delicate hairline ink edge outlining histogram and bar-chart bars, so
+#: adjacent bins and light fills remain crisply separated at print resolution without overpowering
+#: the fill.
+HISTOGRAM_EDGE_WIDTH = 0.35
 
 #: Panel letters, stamped by :func:`render_figure` on every figure with more than one data panel,
 #: in the order the axes were created. Lowercase and bold -- the convention of Nature and of the
@@ -497,9 +497,9 @@ def style_axes(ax: Any, *, grid: str = "major") -> None:
 
     Args:
         ax: Target axes.
-        grid: ``"major"`` for a solid grid on the $y$ axis, ``"xy"`` for one on both axes,
-            ``"both"`` to add a dotted minor grid to ``"xy"``, or ``"none"`` for no grid and a
-            boxed frame.
+        grid: ``"major"`` for a solid grid on the $y$ axis, ``"x"`` for a solid grid on the $x$
+            axis (for horizontal bar or forest plots), ``"xy"`` for one on both axes, ``"both"``
+            to add a dotted minor grid to ``"xy"``, or ``"none"`` for no grid and a boxed frame.
     """
     ax.set_axisbelow(True)
     width = float(plt.rcParams["axes.linewidth"])
@@ -513,8 +513,9 @@ def style_axes(ax: Any, *, grid: str = "major") -> None:
         ax.grid(False)
         return
     ax.grid(False)
+    grid_axis = "y" if grid == "major" else ("x" if grid == "x" else "both")
     ax.grid(
-        True, which="major", axis="y" if grid == "major" else "both", linestyle="-",
+        True, which="major", axis=grid_axis, linestyle="-",
         linewidth=plt.rcParams["grid.linewidth"], alpha=plt.rcParams["grid.alpha"],
         color=plt.rcParams["grid.color"],
     )
@@ -782,11 +783,9 @@ def histogram_panel(
         style_axes(ax)
         return 0
 
-    # Bars separated by a gap in the surface colour rather than outlined in black: the gap tells
-    # adjacent bins apart, and a dark outline round every bar is a second texture that competes
-    # with the distribution it encloses.
+    # Thin ink border outlines each bin crisply so adjacent bars and light fills stay distinct.
     ax.hist(
-        finite, bins=int(bins), color=color, alpha=0.9, edgecolor="white",
+        finite, bins=int(bins), color=color, alpha=0.88, edgecolor=COLOR_BLACK,
         linewidth=HISTOGRAM_EDGE_WIDTH,
     )
     median = float(np.median(finite))
@@ -1499,7 +1498,7 @@ def significance_strip(
         heights,
         width=SIGNIFICANCE_BAR_FRACTION * float(bin_width),
         color=[COLOR_BLUE if height > threshold else COLOR_LIGHT_GRAY for height in heights],
-        edgecolor="white",
+        edgecolor=COLOR_BLACK,
         linewidth=HISTOGRAM_EDGE_WIDTH,
     )
     ax.axhline(

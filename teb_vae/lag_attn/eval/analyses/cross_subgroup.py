@@ -352,12 +352,20 @@ def _write_figure(record: Dict[str, Any], directory: Path) -> Optional[str]:
             # Floored so a p of exactly 0 -- which a permutation-free rank test can return at
             # large n -- does not become an infinite bar that rescales the whole axis.
             heights = -np.log10(np.clip(finite["p_holm"].to_numpy(dtype=np.float64), 1e-300, 1.0))
+            threshold = -np.log10(float(record["alpha"]))
             positions = np.arange(len(finite))
-            axes[0, 0].barh(positions, heights, color=figures.COLOR_BLUE, alpha=0.85)
+            bar_colors = [
+                figures.COLOR_BLUE if h > threshold else figures.COLOR_LIGHT_GRAY
+                for h in heights
+            ]
+            axes[0, 0].barh(
+                positions, heights, color=bar_colors, alpha=0.9,
+                edgecolor=figures.COLOR_BLACK, linewidth=figures.HISTOGRAM_EDGE_WIDTH,
+            )
             axes[0, 0].set_yticks(positions)
             axes[0, 0].set_yticklabels(list(finite["metric"]), fontsize=6)
             axes[0, 0].axvline(
-                -np.log10(float(record["alpha"])), color=figures.COLOR_VERMILLION,
+                threshold, color=figures.COLOR_VERMILLION,
                 linestyle="--", linewidth=1.2,
                 label=f"$\\alpha$ = {float(record['alpha']):g}",
             )
@@ -370,7 +378,7 @@ def _write_figure(record: Dict[str, Any], directory: Path) -> Optional[str]:
             )
         axes[0, 0].set_title(f"Significance by {str(record['group_column']).replace('_', ' ')}")
         axes[0, 0].set_xlabel("$-\\log_{10}$ Holm-adjusted $p$")
-        figures.style_axes(axes[0, 0])
+        figures.style_axes(axes[0, 0], grid="x")
 
         metrics = sorted(record["pairwise"])
         if metrics and len(pairs):

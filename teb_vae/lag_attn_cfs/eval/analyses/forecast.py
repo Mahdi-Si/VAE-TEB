@@ -394,6 +394,7 @@ def build_baseline_figure(
         axis.barh(
             positions, values, height=0.55,
             color=[figures.COLOR_BLUE if value >= 0.0 else figures.COLOR_VERMILLION for value in values],
+            alpha=0.88, edgecolor=figures.COLOR_BLACK, linewidth=figures.HISTOGRAM_EDGE_WIDTH,
         )
         axis.errorbar(
             values, positions, xerr=np.vstack([low, high]),
@@ -407,8 +408,7 @@ def build_baseline_figure(
         axis.text(0.5, 0.5, figures.EMPTY_NOTE, ha="center", va="center", transform=axis.transAxes)
     axis.set_title("Squared-error skill")
     axis.set_xlabel("1 - MSE(model) / MSE(baseline)")
-    figures.style_axes(axis, grid="xy")
-    axis.grid(False, axis="y")
+    figures.style_axes(axis, grid="x")
     return figure
 
 

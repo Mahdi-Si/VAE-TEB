@@ -426,7 +426,7 @@ def _write_figures(frame: pd.DataFrame, directory: Path) -> list:
             )
             ax.bar(
                 positions, values, color=color,
-                edgecolor=figures.COLOR_BLACK, linewidth=0.4,
+                edgecolor=figures.COLOR_BLACK, linewidth=figures.HISTOGRAM_EDGE_WIDTH,
             )
             ax.axhline(0.0, color=figures.COLOR_BLACK, linewidth=0.8)
             ax.set_xticks(positions)

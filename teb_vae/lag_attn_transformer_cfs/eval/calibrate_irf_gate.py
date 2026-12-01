@@ -41,11 +41,25 @@ from teb_vae.lag_attn_transformer_cfs.eval.binding import TRF_CFS_BINDING  # noq
 
 
 @torch.no_grad()
-def collect(task: Any, loader: Any, device: torch.device, batches: int) -> Tuple[np.ndarray, np.ndarray]:
-    """The gate statistic $z$ of every cell, with the own UA and with another recording's.
+def collect(task: Any, loader: Any, device: torch.device, batches: int) -> Tuple[np.ndarray, np.ndarray, int]:
+    r"""Collect the gate statistic $z$ of every scored cell under own UA and deranged wrong UA.
+
+    Batches containing only a single recording cannot be deranged across GUIDs and are skipped for
+    **both** ``z_own`` and ``z_wrong`` so the two distributions come from identical batches.
+
+    Args:
+        task: Rebuilt task exposing ``orig_model``.
+        loader: Shuffled dataloader yielding batches.
+        device: Torch device for forward execution.
+        batches: Maximum number of batches to iterate.
 
     Returns:
-        ``(z_own, z_wrong)``, 1-D arrays over cells.
+        Tuple ``(z_own, z_wrong, n_channels)`` where ``z_own`` and ``z_wrong`` are 1-D finite
+        ``numpy.ndarray`` values and ``n_channels`` is the number of scored IRF channels.
+
+    Raises:
+        ValueError: If no batch contained at least two distinct recordings or no finite wrong-UA
+            cells were collected.
     """
     model = task.orig_model
     generator = torch.Generator().manual_seed(0)
@@ -57,6 +71,9 @@ def collect(task: Any, loader: Any, device: torch.device, batches: int) -> Tuple
     for number, batch in enumerate(loader):
         if number == batches:
             break
+        guids = [str(guid) for guid in batch.guid]
+        if not groups_can_derange(guids):
+            continue  # skip for both own and wrong UA so both distributions share identical batches
         batch = task.transfer_batch_to_device(batch, device, 0)
         features, weight = task._build_raw_target(batch)
         ua, ua_ok, step_ok = task._build_irf_inputs(batch)
@@ -66,17 +83,20 @@ def collect(task: Any, loader: Any, device: torch.device, batches: int) -> Tuple
             coverage_floor=model.coverage_floor, anchors=anchors, anchor_valid=anchor_valid,
         )
         scored = contributing_anchors(mask) > 0
-        guids = [str(guid) for guid in batch.guid]
         own = model.irf_source(features, ua, ua_ok, step_ok, anchors)
         z_own.append(own["z"][..., channels][scored & own["ua_ok"]].flatten().cpu())
-        if not groups_can_derange(guids):
-            continue  # one recording: there is no other recording's UA to hand any row
         donor = make_derangement(len(guids), generator=generator, device=ua.device, groups=guids)
         wrong = model.irf_source(features, ua[donor], ua_ok[donor], step_ok, anchors)
         z_wrong.append(wrong["z"][..., channels][scored & wrong["ua_ok"]].flatten().cpu())
     if not z_wrong:
         raise ValueError("no batch held two recordings, so no wrong-UA cell was drawn; raise batch_size")
-    return torch.cat(z_own).numpy(), torch.cat(z_wrong).numpy()
+    own_arr = torch.cat(z_own).numpy()
+    wrong_arr = torch.cat(z_wrong).numpy()
+    own_arr = own_arr[np.isfinite(own_arr)]
+    wrong_arr = wrong_arr[np.isfinite(wrong_arr)]
+    if wrong_arr.size == 0:
+        raise ValueError("no finite wrong-UA gate statistics were collected; check UA coverage")
+    return own_arr, wrong_arr, int(channels.numel())
 
 
 def main(checkpoint: str, config: Optional[str] = None, shards: Optional[Sequence[str]] = None,
@@ -113,10 +133,10 @@ def main(checkpoint: str, config: Optional[str] = None, shards: Optional[Sequenc
         shuffle=True, stats_path=str(stats or dataset["stat_path"]),
         normalize_fields=dataset["dataloader_config"]["normalize_fields"], prefetch_factor=2, **kwargs,
     )
-    z_own, z_wrong = collect(task, loader, torch_device, batches)
+    z_own, z_wrong, n_channels = collect(task, loader, torch_device, batches)
     k = float(np.quantile(z_wrong, 1.0 - false_open))
     now = float(model.irf_head.gate_k)
-    print(f"cells: {z_own.size} own UA, {z_wrong.size} wrong UA, on {model.irf_channel_index.numel()} channels")
+    print(f"cells: {z_own.size} own UA, {z_wrong.size} wrong UA, on {n_channels} scored channels")
     print(f"at the checkpoint's irf_gate_k = {now:g}: gate open at {np.mean(z_own > now):.3f} of the "
           f"cells with the own UA, {np.mean(z_wrong > now):.3f} with a wrong UA")
     print(f"irf_gate_k = {k:.2f} opens the gate at {false_open:g} of the cells with a wrong UA, "

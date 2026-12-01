@@ -159,7 +159,7 @@ def _write_per_dim_figure(
             per_dim_mean,
             color=np.where(active, figures.COLOR_BLUE, figures.COLOR_GRAY),
             edgecolor=figures.COLOR_BLACK,
-            linewidth=0.4,
+            linewidth=figures.HISTOGRAM_EDGE_WIDTH,
         )
         ax.axhline(
             threshold, color=figures.COLOR_VERMILLION, linestyle="--", linewidth=1.2,

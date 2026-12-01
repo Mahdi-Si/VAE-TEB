@@ -370,14 +370,15 @@ def build_pit_figure(pit: pd.DataFrame, coverage: pd.DataFrame) -> Any:
     if centers.size and np.isfinite(density).any():
         width = float(finite_column(pit, "bin_right")[0] - finite_column(pit, "bin_left")[0])
         axis.bar(
-            centers, density, width=width, color=figures.COLOR_BLUE, alpha=0.9,
-            edgecolor="white", linewidth=figures.HISTOGRAM_EDGE_WIDTH,
+            centers, density, width=width, color=figures.COLOR_BLUE, alpha=0.88,
+            edgecolor=figures.COLOR_BLACK, linewidth=figures.HISTOGRAM_EDGE_WIDTH,
         )
         axis.axhline(
             1.0, color=figures.COLOR_BLACK, linestyle="--", linewidth=figures.LINE_REGULAR,
             label="calibrated",
         )
-        axis.legend(fontsize=figures.FONT_LABEL, loc="best")
+        axis.set_xlim(0.0, 1.0)
+        figures.legend_strip(axis, fontsize=figures.FONT_LABEL)
     else:
         axis.text(
             0.5, 0.5, figures.EMPTY_NOTE, ha="center", va="center", transform=axis.transAxes
@@ -403,7 +404,7 @@ def build_pit_figure(pit: pd.DataFrame, coverage: pd.DataFrame) -> Any:
                   linewidth=figures.LINE_EMPHASIS, label="observed")
         axis.set_xlim(0.0, 1.0)
         axis.set_ylim(0.0, 1.0)
-        axis.legend(fontsize=figures.FONT_LABEL, loc="best")
+        axis.legend(fontsize=figures.FONT_LABEL, loc="upper left")
     else:
         axis.text(
             0.5, 0.5, figures.EMPTY_NOTE, ha="center", va="center", transform=axis.transAxes
@@ -438,8 +439,8 @@ def build_logvar_figure(histogram: pd.DataFrame, bounds: Dict[str, Any]) -> Any:
             finite_column(histogram, "bin_right")[0] - finite_column(histogram, "bin_left")[0]
         )
         axis.bar(
-            centers, fraction, width=width, color=figures.COLOR_BLUE, alpha=0.9,
-            edgecolor="white", linewidth=figures.HISTOGRAM_EDGE_WIDTH,
+            centers, fraction, width=width, color=figures.COLOR_BLUE, alpha=0.88,
+            edgecolor=figures.COLOR_BLACK, linewidth=figures.HISTOGRAM_EDGE_WIDTH,
         )
     else:
         axis.text(
@@ -460,7 +461,7 @@ def build_logvar_figure(histogram: pd.DataFrame, bounds: Dict[str, Any]) -> Any:
         for position in (lo, hi):
             axis.axvline(position, color=figures.COLOR_GRAY, linestyle=":",
                          linewidth=figures.LINE_REGULAR)
-        axis.legend(fontsize=figures.FONT_LABEL, loc="best")
+        figures.legend_strip(axis, fontsize=figures.FONT_LABEL)
     axis.set_title("Decoder log-variance")
     axis.set_xlabel("log-variance")
     axis.set_ylabel("fraction of coefficients")

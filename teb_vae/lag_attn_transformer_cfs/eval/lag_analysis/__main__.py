@@ -32,8 +32,10 @@ from teb_vae.lag_attn_transformer_cfs.eval.lag_analysis.steps import (  # noqa: 
 def parse(argv=None):
     p = argparse.ArgumentParser(prog="python -m teb_vae.lag_attn_transformer_cfs.eval.lag_analysis", description=__doc__)
     p.add_argument("--checkpoint", required=True)
-    p.add_argument("--shards", required=True, nargs="+", help="shard files or globs; all of them are evaluated as one set")
-    p.add_argument("--stats", required=True, help="normalisation statistics the model was fitted with")
+    p.add_argument("--shards", nargs="+", help="shard files or globs; all of them are evaluated as one set; "
+                   "default: the run's own test shards (dataset_config.vae_test_datasets of the resolved config)")
+    p.add_argument("--stats", help="normalisation statistics the model was fitted with; "
+                   "default: dataset_config.stat_path of the resolved config")
     p.add_argument("--out", required=True)
     p.add_argument("--config", help="resolved config of the run (loader settings); default: the file beside the checkpoint")
     p.add_argument("--steps", default=",".join(STEPS), help="comma-separated subset of: " + ", ".join(STEPS))
@@ -157,11 +159,16 @@ def main(argv=None):
     out = Path(args.out)
     (out / "steps").mkdir(parents=True, exist_ok=True)
     device = torch.device(args.device)
+    run_data = core.dataset_config(args.config, args.checkpoint)
+    loader_cfg = run_data["dataloader_config"]
+    # The run's own test shards and stats, unless given: then they always belong to this checkpoint.
+    args.shards = args.shards or run_data["vae_test_datasets"]
+    args.stats = args.stats or run_data["stat_path"]
+    print(f"shards: {args.shards}\nstats: {args.stats}", flush=True)
     shards = sorted({f for pat in args.shards for f in (glob.glob(pat) or [pat])})
     task = core.load_task(args.checkpoint, device)
     model = task.orig_model
     var = core.variant(model)
-    loader_cfg = core.loader_config(args.config, args.checkpoint)
     ds = core.open_dataset(loader_cfg, shards, args.stats)
     ix = core.build_index(ds)
     rows = core.select_rows(ix, args.max_guids, args.seed)
@@ -301,7 +308,14 @@ def main(argv=None):
         # The objective's settings that tell two checkpoints apart, from the model kwargs or else the task's hparams.
         "task_settings": {k: mk[k] if k in mk else task.hparams.get(k) for k in (
             "base_decode", "forecast_ar_residual", "forecast_ar_max", "decoder_logvar_clamp", "coverage_floor", "event_weight_floor",
-            "event_weight_ua_valid", "source_valid_tolerance_s", "target_quality_mask", "freeze_target_path", "lambda_full_wrong")},
+            "event_weight_reach_steps", "event_weight_ua_valid", "event_weight_ua_tolerance_s", "source_valid_tolerance_s",
+            "target_quality_mask", "freeze_target_path", "lambda_full_wrong")},
+        "reward_window": {
+            "eval_steps": core.REWARD_STEPS,
+            "eval_seconds": core.REWARD_STEPS * core.STEP_S,
+            "objective_active": core.has_objective_reward_window(task),
+            "objective_reach_steps": core.reward_steps_of(task) if core.has_objective_reward_window(task) else None,
+        },
         "stats_sha256": sha256(args.stats), "code_version": code_version(),
         "git_commit": commit,
         "versions": {"python": platform.python_version(), "torch": torch.__version__, "numpy": np.__version__, "platform": platform.platform()},
@@ -329,11 +343,12 @@ RUN_ARGS = {
     # The checkpoint to analyse. Run once for the new run's best checkpoint and once for the
     # checkpoint it started from (epoch 369 or 400), with the same shards and stats.
     "checkpoint": "/data/deid/isilon/MS_model/q3_2026/lag_attn_transformer_cfs_new/2026-11-18--[12-40]-lag_attn_trf_cfs_revised/model_checkpoints/lag-attn-trf-cfs-epoch=369.ckpt",
-    # Shard files or globs, evaluated together as one set. These are the training run's validation
-    # shards (healthy only). Add acidosis and HIE shards to fill the "adverse" block of the report.
-    "shards": ["/data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/pre_training_dataset/test/*/shard_*.hdf5"],
-    # The normalisation statistics the checkpoint was trained with.
-    "stats": "/data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/stats.hdf5",
+    # Shard files or globs, evaluated together as one set. None = the run's own test shards
+    # (dataset_config.vae_test_datasets of its resolved config). To fill the "adverse" block of the
+    # report, list the run's test shards here plus acidosis and HIE shards OF THE SAME BUILD.
+    "shards": None,
+    # The normalisation statistics the checkpoint was trained with. None = the resolved config's stat_path.
+    "stats": None,
     # Output folder. None = <run folder>/lag_analysis/<checkpoint name>, beside model_checkpoints;
     # the copy without figures goes to the same path + "_send".
     "out": None,

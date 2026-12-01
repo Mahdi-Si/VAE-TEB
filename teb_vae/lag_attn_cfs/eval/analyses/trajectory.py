@@ -370,7 +370,7 @@ def build_profile_figure(
     )
     _draw_within_segment(
         axes[0, 0], cell,
-        title=readout.name,
+        title=cohort.display_readout_title(readout.name),
         ylabel=readout.ylabel,
     )
     _draw_whole_delivery(

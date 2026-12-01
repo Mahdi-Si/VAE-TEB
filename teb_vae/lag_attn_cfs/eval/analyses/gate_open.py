@@ -49,7 +49,7 @@ from matplotlib.colors import LogNorm
 from scipy import sparse
 
 from teb_vae.lag_attn.nets.lag_report import SECONDS_PER_STEP
-from teb_vae.lag_attn_cfs.eval import figures_seam as figures
+from teb_vae.lag_attn_cfs.eval import cohort, figures_seam as figures
 from teb_vae.lag_attn_cfs.eval._reuse import labels, stats as shared_stats
 from teb_vae.lag_attn_cfs.eval.collect import CONTRACTION_AGE_COLUMN
 from teb_vae.lag_attn_cfs.eval.frames import grouped_frame_entry, per_recording_labels
@@ -344,10 +344,12 @@ class AnchorData:
         """List the cohort keys.
 
         Returns:
-            The pooled cohort first, then each clinical class the recordings carry, sorted.
+            The pooled cohort first, then each clinical class the recordings carry in canonical
+            worst-first severity order (matching the rest of the evaluation figures).
         """
-        present = sorted({name for name in self.cohort_of_recording if name is not None})
-        return [ALL_COHORT, *present]
+        present = {name for name in self.cohort_of_recording if name is not None}
+        ordered = cohort.ordered_groups(list(present), labels.CLASS_COLUMN)
+        return [ALL_COHORT, *ordered]
 
     def recordings_in(self, cohort: str) -> np.ndarray:
         """Select the recordings of one cohort.
@@ -917,7 +919,14 @@ def distribution_table(data: AnchorData) -> pd.DataFrame:
 # Figures
 # =================================================================================================
 def _bars_by_population(
-    ax: Any, summary: pd.DataFrame, quantity: str, cohorts: Sequence[str], *, title: str, ylabel: str
+    ax: Any,
+    summary: pd.DataFrame,
+    quantity: str,
+    cohorts: Sequence[str],
+    *,
+    title: str,
+    ylabel: str,
+    show_legend: bool = True,
 ) -> None:
     """Draw one quantity per population as grouped bars, one bar per cohort.
 
@@ -928,21 +937,22 @@ def _bars_by_population(
         cohorts: The cohort keys, pooled first.
         title: The panel title.
         ylabel: The y axis label.
+        show_legend: Whether to draw the cohort legend on this panel.
     """
     colours = figures.group_colors([c for c in cohorts if c != ALL_COHORT])
     width = 0.8 / max(len(cohorts), 1)
     positions = np.arange(len(POPULATION_KEYS))
-    for index, cohort in enumerate(cohorts):
-        rows = summary[summary["cohort"] == cohort].set_index("population").reindex(POPULATION_KEYS)
+    for index, cohort_key in enumerate(cohorts):
+        rows = summary[summary["cohort"] == cohort_key].set_index("population").reindex(POPULATION_KEYS)
         point = rows[quantity].to_numpy(dtype=float)
         lo = rows[f"{quantity}_lo"].to_numpy(dtype=float)
         hi = rows[f"{quantity}_hi"].to_numpy(dtype=float)
         error = np.vstack([np.clip(point - lo, 0, None), np.clip(hi - point, 0, None)])
         offset = (index - 0.5 * (len(cohorts) - 1)) * width
         ax.bar(positions + offset, np.nan_to_num(point), width=width * 0.92,
-               color=colours.get(cohort, figures.COLOR_GRAY), alpha=0.88,
-               label="all classes" if cohort == ALL_COHORT else cohort,
-               edgecolor="white", linewidth=0.5)
+               color=colours.get(cohort_key, figures.COLOR_GRAY), alpha=0.88,
+               label="all classes" if cohort_key == ALL_COHORT else cohort_key,
+               edgecolor=figures.COLOR_BLACK, linewidth=figures.HISTOGRAM_EDGE_WIDTH)
         ax.errorbar(positions + offset, np.nan_to_num(point), yerr=np.nan_to_num(error),
                     fmt="none", ecolor=figures.COLOR_BLACK, elinewidth=0.7, capsize=1.5)
     ax.axhline(0.0, color=figures.COLOR_BLACK, linewidth=0.6)
@@ -950,7 +960,8 @@ def _bars_by_population(
     ax.set_xticklabels([key.replace("_", " ") for key in POPULATION_KEYS])
     ax.set_title(title)
     ax.set_ylabel(ylabel)
-    ax.legend(fontsize=6, frameon=False)
+    if show_legend:
+        ax.legend(fontsize=6, frameon=False, ncol=min(len(cohorts), 2))
     figures.style_axes(ax)
 
 
@@ -1041,11 +1052,14 @@ def draw_summary_figure(
     """
     fig, axes = figures.panel_grid(6, n_cols=2, panel_height=2.4)
     _bars_by_population(axes[0], summary, "frac", cohorts,
-                        title="Share of anchors per population", ylabel="share of scored anchors")
+                        title="Share of anchors per population", ylabel="share of scored anchors",
+                        show_legend=True)
     _bars_by_population(axes[1], summary, "kl_nats", cohorts,
-                        title="$K_t$ per population", ylabel="nats per anchor")
+                        title="$K_t$ per population", ylabel="nats per anchor",
+                        show_legend=False)
     _bars_by_population(axes[2], summary, "gain_mc_nats", cohorts,
-                        title="Forecast gain per population", ylabel="nats per anchor")
+                        title="Forecast gain per population", ylabel="nats per anchor",
+                        show_legend=False)
     if not by_time.empty:
         _clock_lines(axes[3], by_time, "gain_mc_nats", title="Forecast gain vs time to delivery",
                      xlabel="hours before delivery", ylabel="nats per anchor", invert=True)
@@ -1225,7 +1239,8 @@ def draw_trajectory_figure(
         ax.set_title(title)
         ax.set_xlabel("hours before delivery")
         ax.set_ylabel(ylabel)
-        ax.legend(fontsize=6, frameon=False)
+        if ax.get_legend_handles_labels()[0]:
+            ax.legend(fontsize=6, frameon=False)
         figures.style_axes(ax)
     figures.caveat_note(
         fig, "Median and quartiles over recordings. A dotted line marks a window with a class difference."

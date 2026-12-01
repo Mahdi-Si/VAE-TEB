@@ -271,11 +271,11 @@ def _write_figures(
         positions = np.arange(len(labels))
         axes[0, 0].bar(
             positions - 0.2, observed, width=0.4, label="observed",
-            color=figures.COLOR_BLUE, edgecolor=figures.COLOR_BLACK, linewidth=0.4,
+            color=figures.COLOR_BLUE, edgecolor=figures.COLOR_BLACK, linewidth=figures.HISTOGRAM_EDGE_WIDTH,
         )
         axes[0, 0].bar(
             positions + 0.2, [nominal[label] for label in labels], width=0.4, label="nominal",
-            color=figures.COLOR_GRAY, edgecolor=figures.COLOR_BLACK, linewidth=0.4,
+            color=figures.COLOR_GRAY, edgecolor=figures.COLOR_BLACK, linewidth=figures.HISTOGRAM_EDGE_WIDTH,
         )
         axes[0, 0].set_xticks(positions)
         axes[0, 0].set_xticklabels(

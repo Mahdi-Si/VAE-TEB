@@ -412,7 +412,8 @@ def _draw_figure(
         hi = np.array([row[f"{quantity}_hi"] for row in states], dtype=float)
         error = np.vstack([np.clip(point - lo, 0, None), np.clip(hi - point, 0, None)])
         ax.bar(positions + offset, np.nan_to_num(point), width=0.38, color=STATE_COLORS,
-               hatch=hatch, alpha=0.85, label=label, edgecolor="white", linewidth=0.5)
+               hatch=hatch, alpha=0.88, label=label,
+               edgecolor=figures.COLOR_BLACK, linewidth=figures.HISTOGRAM_EDGE_WIDTH)
         ax.errorbar(positions + offset, np.nan_to_num(point), yerr=np.nan_to_num(error),
                     fmt="none", ecolor=figures.COLOR_BLACK, elinewidth=0.7, capsize=2)
     ax.axhline(0.0, color=figures.COLOR_BLACK, linewidth=0.6)
@@ -426,6 +427,7 @@ def _draw_figure(
     # (f) $K_t$ against the learned gate, in quantile bins over the open anchors.
     ax = axes[5]
     open_rows = frame[available]
+    twin = None
     if KL_COLUMN in open_rows.columns and open_rows["learned"].nunique() > 1:
         quantiles = np.unique(np.quantile(open_rows["learned"], np.linspace(0, 1, GATE_BINS + 1)))
         if quantiles.size >= 2:
@@ -441,10 +443,21 @@ def _draw_figure(
                           color=figures.COLOR_GREEN, linewidth=1.1, linestyle="--", marker="o",
                           markersize=2.5, label="forecast gain")
                 twin.set_ylabel("forecast gain (nats)", color=figures.COLOR_GREEN)
+                twin.spines["top"].set_visible(False)
+                twin.spines["right"].set_visible(True)
+                twin.spines["right"].set_color(figures.COLOR_GREEN)
+                twin.tick_params(axis="y", colors=figures.COLOR_GREEN)
     ax.set_title("$K_t$ and gain vs $g_t$")
     ax.set_xlabel("$g_t$ decile mean, keys open")
     ax.set_ylabel("$K_t$ (nats)", color=figures.COLOR_PURPLE)
+    ax.tick_params(axis="y", colors=figures.COLOR_PURPLE)
     figures.style_axes(ax)
+    handles, labels_ = ax.get_legend_handles_labels()
+    if twin is not None:
+        h2, l2 = twin.get_legend_handles_labels()
+        handles, labels_ = handles + h2, labels_ + l2
+    if handles:
+        ax.legend(handles, labels_, fontsize=6, frameon=False, loc="upper left")
     return figures.render_figure(fig, path)
 
 

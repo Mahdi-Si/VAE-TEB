@@ -639,33 +639,49 @@ def _class_colors(names: Sequence[str]) -> Dict[str, str]:
 def build_heads_figure(anchors: pd.DataFrame, attn_by_class: Dict[str, np.ndarray], heads: pd.DataFrame, step_s: float) -> Any:
     """Per head: the mean attention over lags per class, its support band, and the KL share."""
     n_heads = next(iter(attn_by_class.values())).shape[0]
-    figure, axes = figures.new_figure(n_heads, 2, height_per_row=1.9, width=10.0)
-    colors = _class_colors(list(attn_by_class))
+    figure, axes = figures.new_figure(n_heads, 2, height_per_row=2.1, width=10.0)
+    ordered_names = ["all"] + cohort.ordered_groups(
+        [n for n in attn_by_class if n != "all"], labels.CLASS_COLUMN
+    )
+    ordered_names = [n for n in ordered_names if n in attn_by_class]
+    colors = _class_colors(ordered_names)
     seconds = np.arange(next(iter(attn_by_class.values())).shape[-1]) * step_s
     for m in range(n_heads):
         ax = axes[m, 0]
-        for name, prof in attn_by_class.items():
-            ax.plot(seconds, prof[m], color=colors[name], lw=1.2, label=name)
+        for name in ordered_names:
+            prof = attn_by_class[name]
+            ax.plot(seconds, prof[m], color=colors[name], lw=1.4, label=name)
         row = heads[(heads["cohort"] == "all") & (heads["head"] == m)].iloc[0]
-        ax.axvspan(row["att_first_lag_median"] * step_s, row["att_last_lag_median"] * step_s, color="0.85", zorder=0)
+        ax.axvspan(row["att_first_lag_median"] * step_s, row["att_last_lag_median"] * step_s,
+                   color=figures.COLOR_LIGHT_GRAY, alpha=0.5, linewidth=0, zorder=0)
         ax.set_yscale("symlog", linthresh=1e-3)
-        ax.set_title(f"head {m}: mean attention (shade: median support), KL share {row['kl_share']:.2f}", fontsize=8)
+        ax.set_title(f"Head {m}: mean attention (KL share {row['kl_share']:.2f})")
         ax.set_xlabel("lag (s)")
+        ax.set_ylabel("attention weight")
         if m == 0:
-            ax.legend(fontsize=7)
+            ax.legend(fontsize=figures.FONT_SMALL, loc="upper right", ncol=2)
+        figures.style_axes(ax)
+
         ax = axes[m, 1]
         cls = heads[(heads["head"] == m) & (heads["cohort"] != "all")]
+        cls_order = cohort.ordered_groups(list(cls["cohort"].astype(str)), labels.CLASS_COLUMN)
+        cls = cls.set_index("cohort").reindex(cls_order).reset_index()
         x = np.arange(len(cls))
-        for stat, offset in (("first", -0.2), ("q50", 0.0), ("last", 0.2)):
+        for stat, offset, label_s, clr in (
+            ("first", -0.22, "start", figures.COLOR_GREEN),
+            ("q50", 0.0, "median", figures.COLOR_BLUE),
+            ("last", 0.22, "end", figures.COLOR_VERMILLION),
+        ):
             ax.errorbar(x + offset, cls[f"att_{stat}_lag_median"] * step_s,
                         yerr=[(cls[f"att_{stat}_lag_median"] - cls[f"att_{stat}_lag_q25"]) * step_s,
                               (cls[f"att_{stat}_lag_q75"] - cls[f"att_{stat}_lag_median"]) * step_s],
-                        fmt="o", ms=3, label=stat)
+                        fmt="o", ms=3.5, color=clr, elinewidth=1.1, capsize=2.5, label=label_s)
         ax.set_xticks(x, cls["cohort"])
         ax.set_ylabel("lag (s)")
-        ax.set_title(f"head {m}: support start / median / end per recording (median, IQR)", fontsize=8)
+        ax.set_title(f"Head {m}: support start / median / end (median, IQR)")
         if m == 0:
-            ax.legend(fontsize=7)
+            ax.legend(fontsize=figures.FONT_SMALL, loc="best", ncol=3)
+        figures.style_axes(ax)
     figures.caveat_note(figure)
     return figure
 
@@ -673,45 +689,79 @@ def build_heads_figure(anchors: pd.DataFrame, attn_by_class: Dict[str, np.ndarra
 def build_reach_figure(truncation: pd.DataFrame, horizon: pd.DataFrame, trajectory: pd.DataFrame, grid: np.ndarray, step_s: float) -> Any:
     """Truncation share curves per class; reach by horizon step vs the physiological prediction;
     the readouts against hours before delivery."""
-    figure, axes = figures.new_figure(3, 2, height_per_row=2.3, width=10.0)
-    names = list(truncation["cohort"])
-    colors = _class_colors(names)
-    for _, row in truncation.iterrows():
+    figure, axes = figures.new_figure(3, 2, height_per_row=2.4, width=10.0)
+    present = list(truncation["cohort"])
+    ordered = (["all"] if "all" in present else []) + cohort.ordered_groups(
+        [n for n in present if n != "all"], labels.CLASS_COLUMN
+    )
+    colors = _class_colors(ordered)
+    trunc_idx = truncation.set_index("cohort")
+    for name in ordered:
+        if name not in trunc_idx.index:
+            continue
+        row = trunc_idx.loc[name]
         near = [row[f"near_share_{k}"] for k in grid]
         far = [row[f"far_share_{k}"] for k in grid]
-        axes[0, 0].plot(grid * step_s, near, "-o", ms=2, color=colors[row["cohort"]], label=row["cohort"])
-        axes[0, 1].plot(grid * step_s, far, "-o", ms=2, color=colors[row["cohort"]], label=row["cohort"])
-    axes[0, 0].set_title("keep lags <= k: share of the source gain", fontsize=8)
-    axes[0, 1].set_title("keep lags >= k: share of the source gain", fontsize=8)
-    for ax in axes[0]:
-        ax.axhline(0.9, ls="--", color="0.5", lw=0.8)
-        ax.set_xlabel("k (s)")
-        ax.legend(fontsize=7)
-    for name, part in horizon.groupby("cohort"):
-        axes[1, 0].plot(part["horizon_step"] * step_s, part["effect_end_lag"] * step_s, color=colors.get(name, "k"), label=f"{name} end (90%)")
-        axes[1, 0].plot(part["horizon_step"] * step_s, part["effect_start_lag"] * step_s, ":", color=colors.get(name, "k"))
+        axes[0, 0].plot(grid * step_s, near, "-o", ms=2.5, color=colors[name], label=name)
+        axes[0, 1].plot(grid * step_s, far, "-o", ms=2.5, color=colors[name], label=name)
+    axes[0, 0].set_title(r"Keep lags $\leq k$: share of source gain")
+    axes[0, 1].set_title(r"Keep lags $\geq k$: share of source gain")
+    for col_i, ax in enumerate(axes[0]):
+        ax.axhline(0.9, ls="--", color=figures.COLOR_GRAY, lw=0.9)
+        ax.set_xlabel("$k$ (s)")
+        ax.set_ylabel("share of gain")
+        if col_i == 0:
+            ax.legend(fontsize=figures.FONT_SMALL, loc="lower right")
+        figures.style_axes(ax)
+
+    for name in ordered:
+        part = horizon[horizon["cohort"] == name]
+        if part.empty:
+            continue
+        axes[1, 0].plot(part["horizon_step"] * step_s, part["effect_end_lag"] * step_s,
+                        color=colors.get(name, figures.COLOR_BLACK), label=f"{name} end (90%)")
+        axes[1, 0].plot(part["horizon_step"] * step_s, part["effect_start_lag"] * step_s, ":",
+                        color=colors.get(name, figures.COLOR_BLACK))
     if not horizon.empty:
         allp = horizon[horizon["cohort"] == "all"]
-        axes[1, 0].plot(allp["horizon_step"] * step_s, allp["physiological_lag"] * step_s, "--", color="0.4", label="max(d - tau, 0), d = data delay")
-    axes[1, 0].set_title("lag window the forecast uses, by horizon step (solid end, dotted start)", fontsize=8)
+        axes[1, 0].plot(allp["horizon_step"] * step_s, allp["physiological_lag"] * step_s, "--",
+                        color=figures.COLOR_GRAY, label=r"$\max(d - \tau, 0)$")
+    axes[1, 0].set_title("Effective lag window by horizon (solid: end, dotted: start)")
     axes[1, 0].set_xlabel("horizon (s)")
     axes[1, 0].set_ylabel("lag (s)")
-    axes[1, 0].legend(fontsize=6)
-    for name, part in horizon.groupby("cohort"):
-        axes[1, 1].plot(part["horizon_step"] * step_s, part["gain_nats"], color=colors.get(name, "k"), label=name)
-    axes[1, 1].set_title("source gain by horizon step (nats)", fontsize=8)
+    axes[1, 0].legend(fontsize=figures.FONT_TINY, loc="best", ncol=2)
+    figures.style_axes(axes[1, 0])
+
+    for name in ordered:
+        part = horizon[horizon["cohort"] == name]
+        if not part.empty:
+            axes[1, 1].plot(part["horizon_step"] * step_s, part["gain_nats"],
+                            color=colors.get(name, figures.COLOR_BLACK), label=name)
+    axes[1, 1].set_title("Source gain by horizon step")
     axes[1, 1].set_xlabel("horizon (s)")
-    for ax, metric, title in ((axes[2, 0], "effect_end_lag", "latest lag the forecast needs (90%)"),
-                              (axes[2, 1], "dominant_att_last", "dominant head: last lag in support")):
+    axes[1, 1].set_ylabel("gain (nats)")
+    figures.style_axes(axes[1, 1])
+
+    for col_i, (ax, metric, title) in enumerate((
+        (axes[2, 0], "effect_end_lag", "Latest lag needed (90% gain)"),
+        (axes[2, 1], "dominant_att_last", "Dominant head: last lag in support"),
+    )):
         part = trajectory[trajectory["metric"] == metric]
-        for name, cell in part.groupby("group"):
-            cell = cell.sort_values("bin_center_h")
-            ax.plot(-cell["bin_center_h"], cell["median"] * step_s, "-o", ms=2, color=colors.get(name, "k"), label=name)
-            ax.fill_between(-cell["bin_center_h"], cell["q25"] * step_s, cell["q75"] * step_s, color=colors.get(name, "k"), alpha=0.12)
-        ax.set_title(f"{title}, median and IQR over recordings", fontsize=8)
+        traj_groups = cohort.ordered_groups(
+            [str(g) for g in part["group"].dropna().unique()], labels.CLASS_COLUMN
+        ) if len(part) else []
+        for name in traj_groups:
+            cell = part[part["group"] == name].sort_values("bin_center_h")
+            ax.plot(-cell["bin_center_h"], cell["median"] * step_s, "-o", ms=2.5,
+                    color=colors.get(name, figures.COLOR_BLACK), label=name)
+            ax.fill_between(-cell["bin_center_h"], cell["q25"] * step_s, cell["q75"] * step_s,
+                            color=colors.get(name, figures.COLOR_BLACK), alpha=0.14, linewidth=0)
+        ax.set_title(f"{title} (median, IQR)")
         ax.set_xlabel("hours relative to delivery")
         ax.set_ylabel("lag (s)")
-        ax.legend(fontsize=7)
+        if col_i == 0 and ax.get_legend_handles_labels()[0]:
+            ax.legend(fontsize=figures.FONT_SMALL, loc="best")
+        figures.style_axes(ax)
     figures.caveat_note(figure)
     return figure
 
@@ -719,30 +769,46 @@ def build_reach_figure(truncation: pd.DataFrame, horizon: pd.DataFrame, trajecto
 def build_events_figure(binned: pd.DataFrame, delays: pd.DataFrame, tracking: pd.DataFrame, dominant: int) -> Any:
     """Event-locked: attention on the contraction vs the null, the knockout loss and the gain by
     contraction age; the data's contraction-to-deceleration delay against its null."""
-    figure, axes = figures.new_figure(2, 2, height_per_row=2.4, width=10.0)
-    colors = _class_colors(list(binned["cohort"].unique()))
-    for name, part in binned.groupby("cohort"):
-        part = part.sort_values("age_bin_s")
-        c = colors.get(name, "k")
+    figure, axes = figures.new_figure(2, 2, height_per_row=2.5, width=10.0)
+    present = list(binned["cohort"].unique())
+    ordered = (["all"] if "all" in present else []) + cohort.ordered_groups(
+        [n for n in present if n != "all"], labels.CLASS_COLUMN
+    )
+    colors = _class_colors(ordered)
+    for name in ordered:
+        part = binned[binned["cohort"] == name].sort_values("age_bin_s")
+        if part.empty:
+            continue
+        c = colors.get(name, figures.COLOR_BLACK)
         axes[0, 0].plot(part["age_bin_s"], part[f"ctr_mass_h{dominant}"], color=c, label=name)
         axes[0, 0].plot(part["age_bin_s"], part[f"ctr_null_h{dominant}"], ":", color=c)
         axes[0, 1].plot(part["age_bin_s"], part["ctr_loss"], color=c, label=name)
         axes[1, 0].plot(part["age_bin_s"], part["gain"], color=c, label=name)
-    axes[0, 0].set_title(f"head {dominant}: attention on the contraction (dotted: fixed-filter null)", fontsize=8)
-    axes[0, 1].set_title("forecast gain lost when the contraction's keys are removed (nats)", fontsize=8)
+    axes[0, 0].set_title(f"Head {dominant}: attention on contraction (dotted: fixed-filter null)")
+    axes[0, 0].set_ylabel("attention mass")
+    axes[0, 1].set_title("Forecast gain lost when contraction keys removed")
+    axes[0, 1].set_ylabel("gain loss (nats)")
     row = tracking[(tracking["cohort"] == "all") & (tracking["head"] == dominant)]
     if len(row) and np.isfinite(row["knockout_start_age_s"].iloc[0]):
-        axes[0, 1].axvspan(row["knockout_start_age_s"].iloc[0], row["knockout_end_age_s"].iloc[0], color="0.9", zorder=0)
-    axes[1, 0].set_title("total source gain (nats)", fontsize=8)
-    for ax in (axes[0, 0], axes[0, 1], axes[1, 0]):
+        axes[0, 1].axvspan(row["knockout_start_age_s"].iloc[0], row["knockout_end_age_s"].iloc[0],
+                           color=figures.COLOR_LIGHT_GRAY, alpha=0.5, linewidth=0, zorder=0)
+    axes[1, 0].set_title("Total source gain")
+    axes[1, 0].set_ylabel("gain (nats)")
+    for idx_ax, ax in enumerate((axes[0, 0], axes[0, 1], axes[1, 0])):
         ax.set_xlabel("seconds since contraction onset")
-        ax.legend(fontsize=7)
-    for name, part in delays.groupby("cohort"):
-        axes[1, 1].plot(part["delay_lo_s"] + DELAY_BIN_S / 2, part["excess"], color=colors.get(name, "k"), label=name)
-    axes[1, 1].axhline(0, color="0.5", lw=0.8)
-    axes[1, 1].set_title("data: decelerations per recording after a contraction peak, matched minus null", fontsize=8)
+        if idx_ax == 0 and ax.get_legend_handles_labels()[0]:
+            ax.legend(fontsize=figures.FONT_SMALL, loc="best")
+        figures.style_axes(ax)
+    for name in ordered:
+        part = delays[delays["cohort"] == name]
+        if not part.empty:
+            axes[1, 1].plot(part["delay_lo_s"] + DELAY_BIN_S / 2, part["excess"],
+                            color=colors.get(name, figures.COLOR_BLACK), label=name)
+    axes[1, 1].axhline(0, color=figures.COLOR_GRAY, ls="--", lw=0.8)
+    axes[1, 1].set_title("Data: decelerations after contraction peak (matched $-$ null)")
     axes[1, 1].set_xlabel("peak to nadir (s)")
-    axes[1, 1].legend(fontsize=7)
+    axes[1, 1].set_ylabel("excess count / recording")
+    figures.style_axes(axes[1, 1])
     return figure
 
 

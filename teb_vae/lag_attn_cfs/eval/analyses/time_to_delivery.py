@@ -499,7 +499,7 @@ def build_trajectory_figure(
             if row["group_column"] == axis and row["metric"] == readout.name
         ],
         axis,
-        title=readout.name,
+        title=cohort.display_readout_title(readout.name),
     )
     return figure
 
@@ -558,7 +558,8 @@ def _draw_panel(ax: Any, rows: Sequence[Dict[str, Any]], axis: str, *, title: st
         )
         ax.plot(
             x, _series("median"),
-            marker="o", markersize=3, color=colour, linewidth=figures.LINE_EMPHASIS,
+            marker="o", markersize=3.8, markeredgecolor="white", markeredgewidth=0.6,
+            color=colour, linewidth=figures.LINE_EMPHASIS,
             label=group,
         )
         for row in cell:
@@ -616,7 +617,7 @@ def build_windows_figure(
     order = [int(row["time_bin"]) for row in record.get("per_window") or []]
 
     return figures.windowed_comparison_figure(
-        [(readout.name, [samples.get(key, {}) for key in order], record)],
+        [(cohort.display_readout_title(readout.name), [samples.get(key, {}) for key in order], record)],
         groups=cohort.ordered_groups(present, labels.CLASS_COLUMN),
         bin_width=TRAJECTORY_BIN_HOURS,
         # The same floor the test excludes a cell at, passed rather than defaulted, so the page

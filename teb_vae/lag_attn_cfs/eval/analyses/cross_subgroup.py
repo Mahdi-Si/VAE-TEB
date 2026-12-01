@@ -471,8 +471,16 @@ def build_heatmap_figure(record: Dict[str, Any]) -> Any:
         heights = np.where(
             np.isfinite(p_holm), -np.log10(np.clip(p_holm, 1e-300, 1.0)), 0.0
         )
+        threshold = -np.log10(float(record["alpha"]))
         positions = np.arange(len(table))
-        axis.barh(positions, heights, color=figures.COLOR_BLUE, alpha=0.85)
+        bar_colors = [
+            figures.COLOR_BLUE if (np.isfinite(p) and h > threshold) else figures.COLOR_LIGHT_GRAY
+            for p, h in zip(p_holm, heights)
+        ]
+        axis.barh(
+            positions, heights, color=bar_colors, alpha=0.9,
+            edgecolor=figures.COLOR_BLACK, linewidth=figures.HISTOGRAM_EDGE_WIDTH,
+        )
         for position in positions[~np.isfinite(p_holm)]:
             axis.text(
                 0.0, position, " not testable", va="center", ha="left",
@@ -484,7 +492,7 @@ def build_heatmap_figure(record: Dict[str, Any]) -> Any:
             fontsize=figures.FONT_SMALL,
         )
         axis.axvline(
-            -np.log10(float(record["alpha"])), color=figures.COLOR_VERMILLION,
+            threshold, color=figures.COLOR_VERMILLION,
             linestyle="--", linewidth=figures.LINE_REGULAR,
             label=f"$\\alpha$ = {float(record['alpha']):g}",
         )
@@ -495,9 +503,9 @@ def build_heatmap_figure(record: Dict[str, Any]) -> Any:
             0.5, 0.5, figures.EMPTY_NOTE, transform=axis.transAxes,
             ha="center", va="center", fontsize=figures.FONT_NOTE, color=figures.COLOR_GRAY,
         )
-    axis.set_title(f"Omnibus test by {record['group_column']}")
+    axis.set_title(f"Omnibus test by {str(record['group_column']).replace('_', ' ')}")
     axis.set_xlabel("$-\\log_{10}$ Holm-adjusted $p$")
-    figures.style_axes(axis)
+    figures.style_axes(axis, grid="x")
 
     _draw_effect_heatmap(figure, axes[1, 0], record)
     return figure

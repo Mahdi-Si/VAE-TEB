@@ -150,30 +150,41 @@ def collect(
     lags: int,
     anchor_subsample: int,
     max_batches: Optional[int],
+    u_lags: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Run the model over the loader and keep, per split half, the lagged inputs and the targets.
+    r"""Run the model over the loader and keep, per split half, the lagged inputs and the targets.
 
     Args:
         task: The rebuilt task; its ``orig_model`` is the network.
         loader: The evaluation dataloader.
         device: Where the forward runs.
-        lags: $P$, the history length of the linear forecasters.
+        lags: $P_y$, the target history length of the linear forecasters.
         anchor_subsample: Keep every this-many-th anchor of a sample.
         max_batches: Stop after this many batches; ``None`` reads them all.
+        u_lags: $P_u$, the source history length for ``ridge_yu``; defaults to ``lags``.
 
     Returns:
         ``{"fit": {...}, "eval": {...}, "width_st": int}``. Each half holds ``y_lags``
-        ``(N, P, C)``, ``u_lags`` ``(N, P, C_u)`` and ``target`` ``(N, H, C)``; ``eval`` also holds
-        ``model_full`` and ``model_base`` ``(N, H, C)``, and ``guid``, the recording of each row.
-        All tensors in float64 on the CPU. ``width_st`` is the declared width of the ``fhr_st``
-        block, the forward's first input, so a kept channel whose declared index is below it is a
-        scattering channel.
+        ``(N, P_y, C)``, ``u_lags`` ``(N, P_u, C_u)`` and ``target`` ``(N, H, C)``; ``eval`` also
+        holds ``model_full`` and ``model_base`` ``(N, H, C)``, and ``guid``, the recording of each
+        row. All tensors in float64 on the CPU. ``width_st`` is the declared width of the
+        ``fhr_st`` block, the forward's first input, so a kept channel whose declared index is
+        below it is a scattering channel.
+
+    Raises:
+        ValueError: If the checkpoint uses ``source_path='irf'`` (no posterior mean), if ``u_lags``
+            exceeds the running-gap removal mask width, or if either split half collects no anchors.
     """
     model = task.orig_model
+    if getattr(model, "source_path", "lag_attn") == "irf":
+        raise ValueError(
+            "linear_baselines requires a lag-attention checkpoint with a posterior mean; "
+            "got source_path='irf'."
+        )
+    u_history = lags if u_lags is None else int(u_lags)
+    min_anchor = max(lags, u_history) - 1
     target_gate = getattr(model, "target_gate", None)
-    target_keep = None if target_gate is None else target_gate.keep_index
     source_gate = getattr(model, "source_gate", None)
-    source_keep = None if source_gate is None else source_gate.keep_index
     store: Dict[str, Dict[str, List[torch.Tensor]]] = {
         _FIT: {"y_lags": [], "u_lags": [], "target": []},
         _EVAL: {"y_lags": [], "u_lags": [], "target": [], "model_full": [], "model_base": []},
@@ -196,7 +207,7 @@ def collect(
             model.scored_weight(weight), model.geometry, coverage_floor=model.coverage_floor,
             anchors=anchors, anchor_valid=anchor_valid,
         )
-        keep = (step_mask > 0).all(-1) & anchor_valid & (anchors >= lags - 1)
+        keep = (step_mask > 0).all(-1) & anchor_valid & (anchors >= min_anchor)
         subsample = torch.zeros_like(keep)
         subsample[:, ::anchor_subsample] = True
         keep &= subsample
@@ -208,24 +219,26 @@ def collect(
 
         model_full, model_base = _decode(out["mu_post"]), _decode(out["mu_prior"])
 
-        y = raw_target if target_keep is None else torch.index_select(raw_target, -1, target_keep)
+        # Apply the model's own channel gates (including any alignment delays) so the baselines
+        # read the same aligned streams as the model.
+        y = raw_target if target_gate is None else target_gate(raw_target)
         source = inputs[2]
         # The slot is None on a model with the IRF head and no source-quality mask.
         masked = len(inputs) > 5 and inputs[5] is not None
         source_valid = inputs[5] if masked else torch.ones_like(source, dtype=torch.bool)
-        if source_keep is not None:
-            source = torch.index_select(source, -1, source_keep)
-            source_valid = torch.index_select(source_valid, -1, source_keep)
+        if source_gate is not None:
+            source = source_gate(source)
+            source_valid = source_gate(source_valid.to(source.dtype)) > 0.5
         source = source * source_valid.to(source.dtype)
-        y_lags, u_lags = _lagged(y, anchors, lags), _lagged(source, anchors, lags)
+        y_lags, u_lags_t = _lagged(y, anchors, lags), _lagged(source, anchors, u_history)
         # Under running-gap removal the model never reads a key whose bridge looks past the
         # anchor; ``ridge_yu`` must not read it either. $R_{t\ell}$ is $(B, T, L)$ in lag order.
         removed = inputs[6] if len(inputs) > 6 else None
         if removed is not None:
-            if removed.shape[-1] < lags:
-                raise ValueError(f"lags={lags} exceeds the model's {removed.shape[-1]} lag keys")
+            if removed.shape[-1] < u_history:
+                raise ValueError(f"u_lags={u_history} exceeds the model's {removed.shape[-1]} lag keys")
             at_anchor = removed.gather(1, anchors[:, :, None].expand(-1, -1, removed.shape[-1]))
-            u_lags = u_lags * (~at_anchor[..., :lags, None]).to(u_lags.dtype)
+            u_lags_t = u_lags_t * (~at_anchor[..., :u_history, None]).to(u_lags_t.dtype)
 
         for row, guid in enumerate(batch.guid):
             mask = keep[row]
@@ -233,7 +246,7 @@ def collect(
                 continue
             part = store[_FIT if is_fit_recording(guid) else _EVAL]
             part["y_lags"].append(y_lags[row][mask].double().cpu())
-            part["u_lags"].append(u_lags[row][mask].double().cpu())
+            part["u_lags"].append(u_lags_t[row][mask].double().cpu())
             part["target"].append(target[row][mask].double().cpu())
             if "model_full" in part:
                 part["model_full"].append(model_full[row][mask].double().cpu())
@@ -371,13 +384,18 @@ def write_markdown(path: Path, report: Dict[str, Any]) -> None:
         return "--" if value is None else f"{value:.4f}"
 
     columns = ("mse_all", "mse_all_per_recording", "mse_st", "mse_ph", "mse_tau0_st", "mse_tau0_ph")
+    u_lags_val = report.get("u_lags", report["lags"])
+    lag_txt = (
+        f"History lengths $P_y = {report['lags']}$, $P_u = {u_lags_val}$"
+        if u_lags_val != report["lags"]
+        else f"History length $P = {report['lags']}$"
+    )
     lines = [
         "# Linear baselines",
         "",
         f"Checkpoint `{report['checkpoint_name']}`. {report['n_fit']} fit anchors and "
-        f"{report['n_eval']} scored anchors, split by recording. History length P = "
-        f"{report['lags']}, ridge {report['ridge']}. MSE over the model's scored cells, in "
-        "normalised units.",
+        f"{report['n_eval']} scored anchors, split by recording. {lag_txt}, ridge "
+        f"{report['ridge']}. MSE over the model's scored cells, in normalised units.",
         "",
         "| Forecaster | " + " | ".join(f"`{c}`" for c in columns) + " |",
         "|" + "---|" * (len(columns) + 1),
@@ -399,9 +417,9 @@ def write_markdown(path: Path, report: Dict[str, Any]) -> None:
 
 def main(checkpoint: str, output_dir: str, config: Optional[str] = None,
          overrides: Optional[str] = None, device: Optional[str] = None, lags: Optional[int] = None,
-         anchor_subsample: Optional[int] = None, ridge: Optional[float] = None,
-         max_batches: Optional[int] = None) -> int:
-    """Collect, fit, score and write the report.
+         u_lags: Optional[int] = None, anchor_subsample: Optional[int] = None,
+         ridge: Optional[float] = None, max_batches: Optional[int] = None) -> int:
+    r"""Collect, fit, score and write the report.
 
     Args:
         checkpoint: Path to the checkpoint.
@@ -411,7 +429,8 @@ def main(checkpoint: str, output_dir: str, config: Optional[str] = None,
         overrides: The evaluation override delta. ``None`` uses this package's committed delta,
             which points the loader at the holdout split.
         device: Torch device. ``None`` picks ``cuda:0`` when available.
-        lags: $P$. ``None`` means 6.
+        lags: Target history length $P_y$. ``None`` means 6.
+        u_lags: Source history length $P_u$ for ``ridge_yu``. ``None`` defaults to ``lags``.
         anchor_subsample: Keep every this-many-th anchor. ``None`` means 10.
         ridge: Ridge strength, per fit sample. ``None`` means ``1e-4``.
         max_batches: Stop after this many batches. ``None`` reads them all.
@@ -423,10 +442,13 @@ def main(checkpoint: str, output_dir: str, config: Optional[str] = None,
     from train.data_module import GraphDataModule
 
     lags = 6 if lags is None else int(lags)
+    u_history = lags if u_lags is None else int(u_lags)
     anchor_subsample = 10 if anchor_subsample is None else int(anchor_subsample)
     ridge = 1e-4 if ridge is None else float(ridge)
     if lags < 2:
         raise ValueError(f"lags must be at least 2 for the trend forecaster, got {lags}")
+    if u_history < 1:
+        raise ValueError(f"u_lags must be at least 1, got {u_history}")
 
     checkpoint_path = Path(checkpoint)
     config_path = resolved_config_for(checkpoint_path) if config is None else Path(config)
@@ -443,7 +465,7 @@ def main(checkpoint: str, output_dir: str, config: Optional[str] = None,
 
     data = collect(
         task, GraphDataModule(run_config).test_dataloader(), torch_device,
-        lags=lags, anchor_subsample=anchor_subsample, max_batches=max_batches,
+        lags=lags, u_lags=u_history, anchor_subsample=anchor_subsample, max_batches=max_batches,
     )
     horizon, width = data[_EVAL]["target"].shape[1:]
     cell_mask = model.forecast_likelihood_kwargs()["cell_mask"]
@@ -472,6 +494,7 @@ def main(checkpoint: str, output_dir: str, config: Optional[str] = None,
     report = {
         "checkpoint_name": checkpoint_path.name,
         "lags": lags,
+        "u_lags": u_history,
         "anchor_subsample": anchor_subsample,
         "ridge": ridge,
         "n_fit": int(data[_FIT]["target"].shape[0]),
@@ -500,6 +523,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--overrides")
     p.add_argument("--device")
     p.add_argument("--lags", type=int)
+    p.add_argument("--u-lags", dest="u_lags", type=int)
     p.add_argument("--anchor-subsample", dest="anchor_subsample", type=int)
     p.add_argument("--ridge", type=float)
     p.add_argument("--max-batches", dest="max_batches", type=int)
@@ -531,8 +555,10 @@ RUN_ARGS: Dict[str, Any] = {
     "overrides": None,
     # str | None -- torch device.  (None -> cuda:0 when available, else cpu)
     "device": None,
-    # int | None -- history length P of the linear forecasters.  (None -> 6)
+    # int | None -- target history length P_y of the linear forecasters.  (None -> 6)
     "lags": None,
+    # int | None -- source history length P_u of ridge_yu.  (None -> matches lags)
+    "u_lags": None,
     # int | None -- keep every this-many-th anchor of a sample.  (None -> 10)
     "anchor_subsample": None,
     # float | None -- ridge strength per fit sample.  (None -> 1e-4)
