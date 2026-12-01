@@ -97,6 +97,22 @@ def test_the_pipeline_writes_a_self_describing_folder_and_resumes(tmp_path, caps
     assert again["statistics"] == stats and again["curves"] == result["curves"]
 
 
+def test_without_shards_and_stats_the_run_uses_its_own_test_shards_and_stats(tmp_path):
+    """No --shards and no --stats: both come from the resolved config beside the checkpoint."""
+    checkpoint = _checkpoint(tmp_path)
+    resolved = checkpoint.parent / "resolved_config.yaml"
+    config = yaml.safe_load(resolved.read_text(encoding="utf-8"))
+    config["dataset_config"].update(vae_test_datasets=[str(CAUSAL_SHARD)], stat_path=STATS)
+    resolved.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+    out = tmp_path / "out"
+    argv = _argv(checkpoint, CAUSAL_SHARD, out, ("gain",))
+    del argv[2:6]                                   # drop --shards <shard> --stats <stats>
+
+    assert main(argv) == 0
+    info = json.loads((out / "run_info.json").read_text())
+    assert info["stats"] == STATS and info["n_guids"] == 4
+
+
 def test_run_args_become_the_command_line_the_parser_reads():
     """The Run-button dict: lists expand, flags appear only when True, out defaults beside the run."""
     from teb_vae.lag_attn_transformer_cfs.eval.lag_analysis import __main__ as cli

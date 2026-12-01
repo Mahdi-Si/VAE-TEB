@@ -200,13 +200,13 @@ def _cli(argv: Optional[List[str]] = None) -> int:
 RUN_ARGS: Dict[str, Any] = {
     # The quality-mask experiment: use eval/run_quality_arms.py instead. It takes both arms'
     # checkpoints and output folders by exact path and runs this module once per arm.
-    # Fill in one of the two. A 2026-11-18 checkpoint (S8, epoch 369, and its continuations) pairs
-    # with "overrides": ".../eval_overrides_prod_2026_11_18.yaml", never with the q4 file below.
+    # Fill in one of the two.
     "checkpoint": None,
     "output_dir": None,
-    # The 2026-10-27 build's fold-1 test files and the loader masks that give every arm the
-    # per-anchor quality labels. Both arms use this file.
-    "overrides": "teb_vae/lag_attn_transformer_cfs/eval/configs/eval_overrides_prod_q4.yaml",
+    # The override file must match the build the checkpoint was trained on: it replaces the test
+    # files, and the stats stay the run's own. The 2026-11-18 build (run_s8_*.yaml, S8 epoch 369 and
+    # its continuations) uses the file below. A 2026-10-27 checkpoint uses eval_overrides_prod_q4.yaml.
+    "overrides": "teb_vae/lag_attn_transformer_cfs/eval/configs/eval_overrides_prod_2026_11_18.yaml",
     "device": "cuda:0",
     "num_samples": None,
     "max_batches": None,

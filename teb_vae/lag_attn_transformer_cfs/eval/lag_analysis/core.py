@@ -50,9 +50,9 @@ def variant(model) -> dict:
     return {"lag": lag, "irf": irf, "name": name}
 
 
-def loader_config(config_path, checkpoint) -> dict:
-    """`dataset_config.dataloader_config` of the resolved config: `--config`, else the file beside the
-    checkpoint. The checkpoint itself does not store the loader settings."""
+def dataset_config(config_path, checkpoint) -> dict:
+    """`dataset_config` of the resolved config: `--config`, else the file beside the checkpoint. The
+    checkpoint itself does not store the loader settings, the shards or the stats path."""
     from teb_vae.lag_attn.config import load_config
     from teb_vae.lag_attn_cfs.eval.probe import resolved_config_for
 
@@ -62,8 +62,9 @@ def loader_config(config_path, checkpoint) -> dict:
         raise SystemExit(
             "No resolved config found. Pass --config <resolved_config.yaml>. Needed keys: "
             "dataset_config.dataloader_config.normalize_fields and .dataset_kwargs (load_fields, "
-            f"trim_minutes, ua_step_mask, fhr_step_mask, emit_quality_mask). ({err})")
-    return load_config(str(path))["dataset_config"]["dataloader_config"]
+            "trim_minutes, ua_step_mask, fhr_step_mask, emit_quality_mask), and, unless --shards and "
+            f"--stats are given, dataset_config.vae_test_datasets and .stat_path. ({err})")
+    return load_config(str(path))["dataset_config"]
 
 
 def open_dataset(loader_cfg, shards, stats):
