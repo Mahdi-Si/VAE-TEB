@@ -1183,7 +1183,7 @@ Each heatmap's colour axis sits in its own column, so all rows span the same hou
 
 ## Readout ML figures
 
-The `readout_ml` analysis (`analyses/readout_ml.py`) aggregates all model-generated readouts (never latent states directly, and never recording-length or clinical labels as inputs) to **recording level** (`guid`), runs unsupervised clustering, supervised recording-level cross-validation across five readout families (`forecast`, `kld_coupling`, `latent`, `lag_attention`, `trajectory`), and time-to-delivery horizon classification (`0–4 h`). It writes CSV/JSON tables and six figures into `readout_ml/`.
+The `readout_ml` analysis (`analyses/readout_ml.py`) aggregates all model-generated readouts (never latent states directly, and never recording-length or clinical labels as inputs) to **recording level** (`guid`), runs unsupervised clustering, supervised recording-level cross-validation across five readout families (`forecast`, `kld_coupling`, `latent`, `lag_attention`, `trajectory`), and time-to-delivery horizon classification (`0–6 h` by default, binned into uniform `0.5-h` / 30-minute bins). It writes CSV/JSON tables and six figures into `readout_ml/`.
 
 ### `readout_ml/readout_ml_unsupervised.pdf`
 
@@ -1205,7 +1205,7 @@ The `readout_ml` analysis (`analyses/readout_ml.py`) aggregates all model-genera
 
 ### `readout_ml/readout_ml_ttd_trajectory.pdf`
 
-**Purpose.** Track readout classification AUROC as delivery approaches (`3–4 h` to `0–1 h` left to right): all-available and matched-GUID cohort curves (panel **a**), within delivery mode `no_cs` vs `cs` (panel **b**), strictly causal cumulative cutoffs observing only segments before a decision cutoff (panel **c**), and per-family TTD trajectories (panel **d**).
+**Purpose.** Track readout classification AUROC in uniform `0.5-h` (30-min) bins as delivery approaches (default `5.5–6 h` to `0–0.5 h` left to right): all-available and matched-GUID cohort curves (panel **a**), within delivery mode `no_cs` vs `cs` (panel **b**), strictly causal cumulative cutoffs observing only segments before a decision cutoff (panel **c**), and per-family TTD trajectories (panel **d**).
 
 ### `readout_ml/readout_ml_feature_importance.pdf`
 

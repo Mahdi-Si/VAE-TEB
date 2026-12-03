@@ -195,29 +195,34 @@ TRAJECTORY_CORE_COLUMNS: Tuple[str, ...] = (
     "lag_attn_centroid_s",
 )
 
-#: One-hour delivery windows ordered furthest-to-closest (time flows left -> right toward delivery).
-WINDOWS_1H: Tuple[Tuple[str, float, float], ...] = (
-    ("3-4h", 3.0, 4.0),
-    ("2-3h", 2.0, 3.0),
-    ("1-2h", 1.0, 2.0),
-    ("0-1h", 0.0, 1.0),
-)
+#: Delivery-horizon TTD windows: uniform 0.5-h (30-min) bins defaulting to the last 6 hours.
+DEFAULT_TTD_MAX_HOURS: float = 6.0
+TTD_BIN_HOURS: float = float(cohort.TRAJECTORY_BIN_HOURS)
 
-WINDOWS_0_5H: Tuple[Tuple[str, float, float], ...] = tuple(
-    (f"{a:g}-{b:g}h", a, b)
-    for a, b in (
-        (3.5, 4.0),
-        (3.0, 3.5),
-        (2.5, 3.0),
-        (2.0, 2.5),
-        (1.5, 2.0),
-        (1.0, 1.5),
-        (0.5, 1.0),
-        (0.0, 0.5),
+
+def make_ttd_windows(
+    max_hours: float = DEFAULT_TTD_MAX_HOURS,
+    bin_hours: float = TTD_BIN_HOURS,
+) -> Tuple[Tuple[str, float, float], ...]:
+    """Uniform ``bin_hours`` (0.5 h) windows ordered furthest-to-closest toward delivery."""
+    n = max(1, int(math.ceil(float(max_hours) / float(bin_hours) - 1e-9)))
+    return tuple(
+        (f"{i * bin_hours:g}-{(i + 1) * bin_hours:g}h", round(i * bin_hours, 6), round((i + 1) * bin_hours, 6))
+        for i in range(n - 1, -1, -1)
     )
-)
 
-CUMULATIVE_CUTOFFS_H: Tuple[float, ...] = (3.0, 2.0, 1.0, 0.5, 0.0)
+
+def make_cumulative_cutoffs(
+    max_hours: float = DEFAULT_TTD_MAX_HOURS,
+    bin_hours: float = TTD_BIN_HOURS,
+) -> Tuple[float, ...]:
+    """Uniform ``bin_hours`` (0.5 h) causal cutoffs from ``max_hours - bin_hours`` down to ``0.0``."""
+    n = max(1, int(math.ceil(float(max_hours) / float(bin_hours) - 1e-9)))
+    return tuple(round(i * bin_hours, 6) for i in range(n - 1, -1, -1))
+
+
+WINDOWS_0_5H: Tuple[Tuple[str, float, float], ...] = make_ttd_windows(DEFAULT_TTD_MAX_HOURS, TTD_BIN_HOURS)
+CUMULATIVE_CUTOFFS_H: Tuple[float, ...] = make_cumulative_cutoffs(DEFAULT_TTD_MAX_HOURS, TTD_BIN_HOURS)
 
 MODEL_DISPLAY: Dict[str, str] = {
     "logistic_l2": "Logistic (L2)",
@@ -1745,14 +1750,19 @@ def fit_ttd_classification(
     n_splits: int = 5,
     n_repeats: int = 2,
     n_boot: int = 150,
+    max_hours: Optional[float] = None,
 ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
-    """Evaluate classification across 1-h/0.5-h delivery windows, matched early-vs-late cohort, and cumulative horizons."""
+    """Evaluate classification across uniform 0.5-h delivery windows, matched cohort, and causal horizons."""
     if cohort.HOURS_COLUMN not in seg_df.columns or seg_df[cohort.HOURS_COLUMN].notna().sum() == 0:
         return pd.DataFrame(), {"skipped": True, "reason": "no finite epoch / delivery-clock timestamps"}
 
     static_cols = [c for c in feature_sets.get("all_static", []) if c in seg_df.columns]
     if not static_cols:
         return pd.DataFrame(), {"skipped": True, "reason": "no static model readout features available"}
+
+    horizon_h = float(max_hours) if max_hours is not None else DEFAULT_TTD_MAX_HOURS
+    windows_0_5h = make_ttd_windows(horizon_h, TTD_BIN_HOURS)
+    cutoffs_h = make_cumulative_cutoffs(horizon_h, TTD_BIN_HOURS)
 
     meta = features_df.set_index("guid")[[labels.CLASS_COLUMN, labels.SUBGROUP_COLUMN, "delivery_mode"]]
     hours = np.asarray(seg_df[cohort.HOURS_COLUMN], dtype=np.float64)
@@ -1821,8 +1831,8 @@ def fit_ttd_classification(
                 oofs[(tname, mname)] = np.asarray(res["oof_prob"], dtype=np.float64)
         return oofs
 
-    # 1. Instantaneous 1-h windows (plus per-family trajectory on adverse_vs_healthy).
-    for wlbl, lo, hi in WINDOWS_1H:
+    # 1. Instantaneous uniform 0.5-h windows across the whole configured horizon.
+    for wlbl, lo, hi in windows_0_5h:
         wm = _window_mask(hours, lo, hi)
         if not wm.any():
             continue
@@ -1831,18 +1841,29 @@ def fit_ttd_classification(
         _eval_slice(
             sub_seg,
             static_cols,
-            mode="window_1h",
+            mode="window_0_5h",
             win_label=wlbl,
             center_h=center,
             fset_name="all_static",
-            task_names=("adverse_vs_healthy", "hie_vs_healthy", "adverse_vs_healthy_no_cs", "adverse_vs_healthy_cs"),
+            task_names=("adverse_vs_healthy", "hie_vs_healthy"),
+            models=("logistic_l2", "random_forest"),
+        )
+        _eval_slice(
+            sub_seg,
+            static_cols,
+            mode="window_0_5h",
+            win_label=wlbl,
+            center_h=center,
+            fset_name="all_static",
+            task_names=("adverse_vs_healthy_no_cs", "adverse_vs_healthy_cs"),
+            models=("logistic_l2",),
         )
         for fam in STATIC_FAMILIES:
             fcols = [c for c in feature_sets.get(fam, []) if c in sub_seg.columns]
             _eval_slice(
                 sub_seg,
                 fcols,
-                mode="window_1h",
+                mode="window_0_5h",
                 win_label=wlbl,
                 center_h=center,
                 fset_name=fam,
@@ -1850,23 +1871,7 @@ def fit_ttd_classification(
                 models=("logistic_l2",),
             )
 
-    # 2. Instantaneous 0.5-h windows when enough recordings populate the bins.
-    for wlbl, lo, hi in WINDOWS_0_5H:
-        wm = _window_mask(hours, lo, hi)
-        if not wm.any():
-            continue
-        _eval_slice(
-            seg_df[wm],
-            static_cols,
-            mode="window_0_5h",
-            win_label=wlbl,
-            center_h=0.5 * (lo + hi),
-            fset_name="all_static",
-            task_names=("adverse_vs_healthy", "hie_vs_healthy"),
-            models=("logistic_l2",),
-        )
-
-    # 3. Matched early (>=2h) vs late (0-1h) cohort control on identical GUIDs.
+    # 2. Matched early (>=2h) vs late (0-1h) cohort control on identical GUIDs.
     matched_summary: Dict[str, Any] = {}
     m_early = np.isfinite(hours) & (hours >= 2.0)
     m_late = np.isfinite(hours) & (hours < 1.0)
@@ -1879,7 +1884,7 @@ def fit_ttd_classification(
             static_cols,
             mode="matched_early_late",
             win_label="early_ge2h",
-            center_h=3.0,
+            center_h=0.5 * (2.0 + horizon_h),
             fset_name="all_static",
             task_names=("adverse_vs_healthy", "hie_vs_healthy"),
             restrict_guids=matched_guids,
@@ -1920,8 +1925,8 @@ def fit_ttd_classification(
                         "delta_ci_hi": float(np.percentile(deltas, 97.5)) if deltas else float("nan"),
                     }
 
-    # 4. Causal cumulative horizons (segments >= cutoff_h only).
-    for c_h in CUMULATIVE_CUTOFFS_H:
+    # 3. Causal cumulative horizons (segments >= cutoff_h only).
+    for c_h in cutoffs_h:
         cm = np.isfinite(hours) & (hours >= float(c_h))
         if not cm.any():
             continue
@@ -1955,7 +1960,8 @@ def fit_ttd_classification(
                 col_ok = np.isfinite(X).mean(axis=0) >= 0.5
                 if not col_ok.any():
                     continue
-                for mname in ("logistic_l2", "random_forest"):
+                c_models = ("logistic_l2", "random_forest") if tname == "adverse_vs_healthy" else ("logistic_l2",)
+                for mname in c_models:
                     res = _evaluate_cv(
                         X[:, col_ok],
                         y,
@@ -1988,7 +1994,12 @@ def fit_ttd_classification(
                     )
 
     ttd_df = pd.DataFrame(ttd_rows)
-    return ttd_df, {"skipped": False, "matched_early_late": matched_summary}
+    return ttd_df, {
+        "skipped": False,
+        "max_hours": float(horizon_h),
+        "bin_hours": float(TTD_BIN_HOURS),
+        "matched_early_late": matched_summary,
+    }
 
 
 # =================================================================================================
@@ -2264,7 +2275,7 @@ def build_ttd_trajectory_figure(ttd_df: pd.DataFrame, ttd_summary: Dict[str, Any
     """2x2 delivery-horizon classification trajectory flowing left -> right toward delivery."""
     fig, axes = figures.new_figure(2, 2, height_per_row=figures.PANEL_HEIGHT + 0.25)
     titles = (
-        "1-h window AUROC toward delivery",
+        "0.5-h window AUROC toward delivery",
         "Within delivery-mode AUROC (no_cs vs. cs)",
         "Causal cumulative horizon AUROC",
         "Per-family AUROC toward delivery",
@@ -2275,16 +2286,18 @@ def build_ttd_trajectory_figure(ttd_df: pd.DataFrame, ttd_summary: Dict[str, Any
         figures.caveat_note(fig, SHORT_FOOTNOTE)
         return fig
 
-    w1 = ttd_df[(ttd_df["mode"] == "window_1h") & (ttd_df["model"] == "logistic_l2")]
+    w = ttd_df[(ttd_df["mode"] == "window_0_5h") & (ttd_df["model"] == "logistic_l2")]
+    if w.empty:
+        w = ttd_df[(ttd_df["mode"] == "window_1h") & (ttd_df["model"] == "logistic_l2")]
 
-    # (a) Adverse vs healthy and HIE vs healthy across 1-h windows
+    # (a) Adverse vs healthy and HIE vs healthy across 0.5-h windows
     ax = axes[0, 0]
     drawn = False
     for tname, lbl, clr in (
         ("adverse_vs_healthy", "Adverse vs. Healthy", figures.PAPER_PALETTE["COLOR_BLUE"]),
         ("hie_vs_healthy", "HIE vs. Healthy", figures.PAPER_PALETTE["COLOR_VERMILLION"]),
     ):
-        sub = w1[(w1["task"] == tname) & (w1["feature_set"] == "all_static")].sort_values("center_h", ascending=False)
+        sub = w[(w["task"] == tname) & (w["feature_set"] == "all_static")].sort_values("center_h", ascending=False)
         if not sub.empty:
             drawn = True
             xv = -np.asarray(sub["center_h"], dtype=float)
@@ -2295,7 +2308,8 @@ def build_ttd_trajectory_figure(ttd_df: pd.DataFrame, ttd_summary: Dict[str, Any
     matched = ttd_summary.get("matched_early_late") or {}
     if "adverse_vs_healthy" in matched:
         m = matched["adverse_vs_healthy"]
-        ax.plot([-3.0, -0.5], [m["early_auroc"], m["late_auroc"]], "--s", color=figures.PAPER_PALETTE["COLOR_BLACK"], label=f"Matched GUIDs (n={m['n_matched_recordings']})")
+        early_x = -0.5 * (2.0 + float(ttd_summary.get("max_hours") or DEFAULT_TTD_MAX_HOURS))
+        ax.plot([early_x, -0.5], [m["early_auroc"], m["late_auroc"]], "--s", color=figures.PAPER_PALETTE["COLOR_BLACK"], label=f"Matched GUIDs (n={m['n_matched_recordings']})")
     if drawn:
         ax.axhline(0.5, color=figures.PAPER_PALETTE["COLOR_GRAY"], ls="--", lw=0.8)
         ax.set_xlabel("Hours relative to delivery (furthest -> delivery)")
@@ -2314,7 +2328,7 @@ def build_ttd_trajectory_figure(ttd_df: pd.DataFrame, ttd_summary: Dict[str, Any
         ("adverse_vs_healthy_no_cs", "Vaginal (no_cs)", figures.PAPER_PALETTE["COLOR_GREEN"]),
         ("adverse_vs_healthy_cs", "Caesarean (cs)", figures.PAPER_PALETTE["COLOR_ORANGE"]),
     ):
-        sub = w1[(w1["task"] == tname) & (w1["feature_set"] == "all_static")].sort_values("center_h", ascending=False)
+        sub = w[(w["task"] == tname) & (w["feature_set"] == "all_static")].sort_values("center_h", ascending=False)
         if not sub.empty:
             drawn_b = True
             ax.plot(-np.asarray(sub["center_h"], float), sub["auroc"], "-o", color=clr, label=lbl)
@@ -2356,7 +2370,7 @@ def build_ttd_trajectory_figure(ttd_df: pd.DataFrame, ttd_summary: Dict[str, Any
     ax = axes[1, 1]
     drawn_d = False
     for fam in STATIC_FAMILIES:
-        sub = w1[(w1["task"] == "adverse_vs_healthy") & (w1["feature_set"] == fam)].sort_values("center_h", ascending=False)
+        sub = w[(w["task"] == "adverse_vs_healthy") & (w["feature_set"] == fam)].sort_values("center_h", ascending=False)
         if not sub.empty:
             drawn_d = True
             ax.plot(-np.asarray(sub["center_h"], float), sub["auroc"], "-o", color=FAMILY_COLORS[fam], label=FAMILY_DISPLAY[fam])
@@ -2510,6 +2524,7 @@ def run_readout_ml_analysis(
         n_splits=n_splits,
         n_repeats=n_repeats,
         n_boot=n_boot,
+        max_hours=eval_config.get("max_hours_before_delivery"),
     )
 
     # Persist tabular artifacts.
@@ -2543,7 +2558,7 @@ def run_readout_ml_analysis(
     def _lookup_ttd(win: str, task: str = "adverse_vs_healthy") -> Optional[float]:
         if ttd_df.empty:
             return None
-        sub = ttd_df[(ttd_df["mode"] == "window_1h") & (ttd_df["window_label"] == win) & (ttd_df["task"] == task) & (ttd_df["model"] == "logistic_l2") & (ttd_df["feature_set"] == "all_static")]
+        sub = ttd_df[(ttd_df["mode"] == "window_0_5h") & (ttd_df["window_label"] == win) & (ttd_df["task"] == task) & (ttd_df["model"] == "logistic_l2") & (ttd_df["feature_set"] == "all_static")]
         if sub.empty:
             return None
         val = float(sub["auroc"].iloc[0])
@@ -2561,7 +2576,8 @@ def run_readout_ml_analysis(
         "adverse_vs_healthy_no_cs_auroc": _lookup_auroc("adverse_vs_healthy_no_cs", "all_with_trajectory"),
         "adverse_vs_healthy_cs_auroc": _lookup_auroc("adverse_vs_healthy_cs", "all_with_trajectory"),
         "placebo_healthy_bg_vs_no_bg_auroc": _lookup_auroc("placebo_healthy_bg_vs_no_bg", "all_with_trajectory"),
-        "ttd_late_0_1h_auroc": _lookup_ttd("0-1h"),
+        "ttd_late_0_1h_auroc": matched_adv.get("late_auroc"),
+        "ttd_final_0_5h_auroc": _lookup_ttd("0-0.5h"),
         "ttd_matched_delta_auroc": matched_adv.get("delta_late_minus_early"),
     }
 

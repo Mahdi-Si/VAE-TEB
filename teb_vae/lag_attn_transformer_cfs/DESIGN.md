@@ -853,7 +853,7 @@ folder. The folder can be read without the machine, the data or a cache.
 ```bash
 python -m teb_vae.lag_attn_transformer_cfs.eval.lag_analysis \
     --checkpoint <ckpt> --shards <glob or files ...> --stats <stats.hdf5> --out <dir> \
-    [--config <resolved_config.yaml>] [--steps gain,shift,...] [--max-guids N] [--batch-size 16] \
+    [--config <resolved_config.yaml>] [--steps gain,shift,...] [--max-hours 6.0] [--max-guids N] [--batch-size 16] \
     [--num-workers 2] [--k-samples 8] [--device cuda] [--seed 0] [--force] [--report-only]
 ```
 
@@ -889,9 +889,9 @@ pending steps share one pass over the data; an arm is computed once per batch.
 | `clamp` | Share of the gain kept with the attention replaced by the position-only, the static and the reversed profile | lag attention |
 | `clock` | How much of the course of gate, KL and lag follows a donor's UA; gain dip after the donor's contractions | lag attention |
 | `events` | Gain, gate and KL locked on contraction onset, with the donor's clock as the null; gain peak time; first opening of the gate | any variant |
-| `groups` | Specific gain, KL, gate open share and expected lag by class, delivery mode, and delivery-mode-stratified TTD trajectories (`groups_ttd_by_class.png`); class differences; slow-channel swap | any variant (class names) |
+| `groups` | Specific gain, KL, gate open share and expected lag by class, delivery mode, and uniform 30-min (`0.5-h`) delivery-mode-stratified TTD trajectories across the configured horizon (`--max-hours`, default `6.0 h`; `groups_ttd_by_class.png`); class differences; slow-channel swap | any variant (class names) |
 | `irf` | Gate-open share with own and wrong UA, forecast gaps of the head's shift, level-channel delay and its reliability, planted delays, link to the lag-attention path | IRF head |
-| `lag_traj` | Lag distributions on pooled last-decile KLD anchors (`top`, $\ge Q_{90}$ across scored anchors), per-segment top-10% companion (`seg_top`), 10-decile shift, and 0.5-h delivery trajectories across classes stratified by delivery mode (`lag_traj_*.png`) | lag attention |
+| `lag_traj` | Lag distributions and KLD-scaled lag profiles ($\tilde{K}_\ell = \sum_h K_h\alpha_{h,\ell}$, nats/anchor, on both `top` and `all` anchors) on pooled top 90–100% KLD anchors (`top`, $\ge Q_{90}$ across scored anchors) vs. bottom 0–90% complement (`rest`, $< Q_{90}$) and per-segment top 10% (`seg_top`), 10-decile shift, shape features (peak, quartiles, SD spread, FWHM, effective support, skewness, lag bands), anchor `argmax` histograms, per-head KLD-scaled lag maps, direct within-mode between-class lag comparisons and 2D/1D contrast trajectories across uniform 30-min (`0.5-h`) delivery bins (`--max-hours`, default `6.0 h`) stratified by delivery mode (`lag_traj_*.png`) | lag attention |
 | `raw` | Model-free: FHR level around the UA peak of a contraction, nadir delay and depth overall, by class, and vs. TTD (`raw_class_ttd.png`) | no model output |
 
 Definitions follow `tmp/lag_analysis_369/design/PREREG.md`; each statistic carries its one-sentence

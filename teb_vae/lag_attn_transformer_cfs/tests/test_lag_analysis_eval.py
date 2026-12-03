@@ -155,7 +155,13 @@ def test_lag_traj_multi_class_delivery_modes_and_analytic_accuracy(tmp_path) -> 
     import numpy as np
 
     from teb_vae.lag_attn_transformer_cfs.eval.lag_analysis import report
-    from teb_vae.lag_attn_transformer_cfs.eval.lag_analysis.core import N_TTD30, STEP_S
+    from teb_vae.lag_attn_transformer_cfs.eval.lag_analysis.core import N_TIME_BINS, N_TTD30, STEP_S, make_ttd_bins
+
+    assert N_TIME_BINS == 12 and N_TTD30 == 12
+    bins4 = make_ttd_bins(4.0)
+    bins8 = make_ttd_bins(8.0)
+    assert len(bins4) == 9 and np.allclose(np.diff(bins4), 30.0)
+    assert len(bins8) == 17 and np.allclose(np.diff(bins8), 30.0)
 
     out = tmp_path / "synthetic"
     (out / "steps").mkdir(parents=True)
@@ -183,6 +189,7 @@ def test_lag_traj_multi_class_delivery_modes_and_analytic_accuracy(tmp_path) -> 
     prof_attn_seg_top = np.zeros((G, L), dtype=np.float32)
     prof_attn_all = np.zeros((G, L), dtype=np.float32)
     prof_kl_top_b30 = np.full((G, N_TTD30, L), np.nan, dtype=np.float32)
+    prof_kl_all_b30 = np.full((G, N_TTD30, L), np.nan, dtype=np.float32)
     prof_attn_top_b30 = np.full((G, N_TTD30, L), np.nan, dtype=np.float32)
     prof_kl_rest_b30 = np.full((G, N_TTD30, L), np.nan, dtype=np.float32)
     prof_kl_seg_top_b30 = np.full((G, N_TTD30, L), np.nan, dtype=np.float32)
@@ -202,8 +209,9 @@ def test_lag_traj_multi_class_delivery_modes_and_analytic_accuracy(tmp_path) -> 
         prof_attn_all[g] = _one_hot(2)
         for b in range(N_TTD30):
             if is_adv:
-                # Exact +2.0 s/h forward drift around 24 s: place weights between lags 5..7
-                target_s = 24.0 + 2.0 * (-(centres_h[b]) + 2.0)
+                # Exact +2.0 s/h forward drift across all 12 uniform 0.5-h bins (5.75 h .. 0.25 h).
+                prof_kl_top_b30[g, b] = 0.0
+                target_s = 26.0 + 2.0 * (-(centres_h[b]) + 3.0)
                 hi_i = min(L - 1, max(1, int(np.ceil(target_s / STEP_S))))
                 lo_i = hi_i - 1
                 w_hi = np.clip((target_s - lo_i * STEP_S) / STEP_S, 0.0, 1.0)
@@ -222,24 +230,64 @@ def test_lag_traj_multi_class_delivery_modes_and_analytic_accuracy(tmp_path) -> 
     prof_h_top = np.zeros((G, M, L), dtype=np.float32)
     prof_h_top[:, 0, 5] = 1.0
     prof_h_top[:, 1, 2] = 1.0
+    prof_h_kl_top = np.zeros((G, M, L), dtype=np.float32)
+    prof_h_kl_all = np.zeros((G, M, L), dtype=np.float32)
+    argmax_hist_top = np.zeros((G, L), dtype=np.float32)
+    argmax_hist_rest = np.zeros((G, L), dtype=np.float32)
+    argmax_hist_seg_top = np.zeros((G, L), dtype=np.float32)
+    argmax_hist_top_b30 = np.full((G, N_TTD30, L), np.nan, dtype=np.float32)
+    argmax_kl_top = np.zeros(G, dtype=np.float32)
+    argmax_kl_rest = np.full(G, 1.0, dtype=np.float32)
+
+    for g, s in enumerate(subs):
+        is_adv = s.startswith("hie") or s.startswith("acidosis")
+        top_idx = 6 if is_adv else 4   # 24 s vs 16 s -> +8 s shift
+        scale_top = 2.0 if is_adv else 1.0
+        scale_all = 0.6 if is_adv else 0.3
+        # Preserve exact normalized distributions while scaling profiles by KLD magnitude (nats / anchor).
+        prof_kl_top[g] = _one_hot(top_idx) * scale_top
+        prof_kl_seg_top[g] = _one_hot(top_idx) * scale_top
+        prof_kl_rest[g] = _one_hot(1) * 0.2   # 4 s, 0.2 nats -> top - rest = 20 s (adverse) / 12 s (healthy)
+        prof_kl_all[g] = _one_hot(2) * scale_all
+        prof_kl_top_b30[g] *= scale_top
+        prof_kl_all_b30[g] = np.broadcast_to(_one_hot(2) * scale_all, (N_TTD30, L))
+        prof_kl_seg_top_b30[g] *= scale_top
+        prof_kl_rest_b30[g] *= 0.2
+        prof_h_kl_top[g, 0, 5] = 1.5 if is_adv else 0.75
+        prof_h_kl_top[g, 1, 2] = 0.5 if is_adv else 0.25
+        prof_h_kl_all[g, 0, 2] = 0.4
+        prof_h_kl_all[g, 1, 1] = 0.1
+        argmax_kl_top[g] = float(top_idx)
+        argmax_hist_top[g] = _one_hot(top_idx)
+        argmax_hist_seg_top[g] = _one_hot(top_idx)
+        argmax_hist_rest[g] = _one_hot(1)
+        for b in range(N_TTD30):
+            argmax_hist_top_b30[g, b] = _one_hot(top_idx)
+
     kl_edges = np.linspace(0.05, 1.5, 11, dtype=np.float64)
 
     np.savez_compressed(
         out / "steps" / "lag_traj.npz",
         guid=guids, subgroup=subs, key="unitkey", kl_edges=kl_edges,
-        kl_all=np.full(G, 0.3, np.float32), kl_top=np.full(G, 1.4, np.float32),
-        kl_rest=np.full(G, 0.1, np.float32), kl_seg_top=np.full(G, 1.2, np.float32),
+        kl_all=np.array([0.6 if (s.startswith("hie") or s.startswith("acidosis")) else 0.3 for s in subs], np.float32),
+        kl_top=np.array([2.0 if (s.startswith("hie") or s.startswith("acidosis")) else 1.0 for s in subs], np.float32),
+        kl_rest=np.full(G, 0.2, np.float32), kl_seg_top=np.full(G, 1.2, np.float32),
         top_frac=np.full(G, 0.1, np.float32),
         **{"top_frac@bin30": np.full((G, N_TTD30), 0.1, np.float32)},
+        argmax_kl_top=argmax_kl_top, argmax_kl_rest=argmax_kl_rest,
+        argmax_hist_top=argmax_hist_top, argmax_hist_rest=argmax_hist_rest, argmax_hist_seg_top=argmax_hist_seg_top,
+        **{"argmax_hist_top@bin30": argmax_hist_top_b30},
         prof_kl_top=prof_kl_top, prof_kl_rest=prof_kl_rest, prof_kl_seg_top=prof_kl_seg_top, prof_kl_all=prof_kl_all,
         prof_attn_top=prof_attn_top, prof_attn_rest=prof_attn_rest, prof_attn_seg_top=prof_attn_seg_top, prof_attn_all=prof_attn_all,
         **{
-            "prof_kl_top@bin30": prof_kl_top_b30, "prof_attn_top@bin30": prof_attn_top_b30,
+            "prof_kl_top@bin30": prof_kl_top_b30, "prof_kl_all@bin30": prof_kl_all_b30,
+            "prof_attn_top@bin30": prof_attn_top_b30,
             "prof_kl_rest@bin30": prof_kl_rest_b30, "prof_kl_seg_top@bin30": prof_kl_seg_top_b30,
             "prof_attn_seg_top@bin30": prof_attn_seg_top_b30,
         },
         prof_kl_decile=prof_dec, prof_attn_decile=prof_dec,
         prof_h_top=prof_h_top, prof_h_all=prof_h_top,
+        prof_h_kl_top=prof_h_kl_top, prof_h_kl_all=prof_h_kl_all,
     )
     np.savez_compressed(
         out / "steps" / "groups.npz",
@@ -247,11 +295,11 @@ def test_lag_traj_multi_class_delivery_modes_and_analytic_accuracy(tmp_path) -> 
         gm=np.full(G, 0.05, np.float32), gs=np.full(G, 0.02, np.float32), open=np.full(G, 0.5, np.float32),
         kl=np.full(G, 0.4, np.float32), elag=np.stack([np.full(G, 4.0, np.float32), np.full(G, 2.0, np.float32)], 1),
         **{
-            "gm@bin": np.full((G, 4), 0.05, np.float32),
-            "gs@bin": np.full((G, 4), 0.02, np.float32),
-            "open@bin": np.full((G, 4), 0.5, np.float32),
-            "kl@bin": np.full((G, 4), 0.4, np.float32),
-            "elag@bin": np.stack([np.full((G, 4), 4.0, np.float32), np.full((G, 4), 2.0, np.float32)], 2),
+            "gm@bin": np.full((G, N_TIME_BINS), 0.05, np.float32),
+            "gs@bin": np.full((G, N_TIME_BINS), 0.02, np.float32),
+            "open@bin": np.full((G, N_TIME_BINS), 0.5, np.float32),
+            "kl@bin": np.full((G, N_TIME_BINS), 0.4, np.float32),
+            "elag@bin": np.stack([np.full((G, N_TIME_BINS), 4.0, np.float32), np.full((G, N_TIME_BINS), 2.0, np.float32)], 2),
         },
     )
     np.savez_compressed(
@@ -281,9 +329,9 @@ def test_lag_traj_multi_class_delivery_modes_and_analytic_accuracy(tmp_path) -> 
         guid=guids, subgroup=subs, key="unitkey",
         r_s=r_s, r_n=r_n, r_ev=np.full(G, 10.0, np.float32),
         **{
-            "r_s@bin": np.repeat(r_s[:, None, :, :], 4, axis=1),
-            "r_n@bin": np.repeat(r_n[:, None, :, :], 4, axis=1),
-            "r_ev@bin": np.full((G, 4), 10.0, np.float32),
+            "r_s@bin": np.repeat(r_s[:, None, :, :], N_TIME_BINS, axis=1),
+            "r_n@bin": np.repeat(r_n[:, None, :, :], N_TIME_BINS, axis=1),
+            "r_ev@bin": np.full((G, N_TIME_BINS), 10.0, np.float32),
         },
     )
 
@@ -300,19 +348,67 @@ def test_lag_traj_multi_class_delivery_modes_and_analytic_accuracy(tmp_path) -> 
     assert np.isclose(stats["lag_traj.top_vs_rest_centroid_delta.hie@hie"]["estimate"], 20.0, atol=1e-4)
     assert np.isclose(stats["lag_traj.top_drift_centroid_kl.hie@hie"]["estimate"], 2.0, atol=1e-4)
     assert np.isclose(stats["lag_traj.top_drift_centroid_kl.healthy_bg@healthy_bg"]["estimate"], 0.0, atol=1e-4)
+    assert np.isclose(stats["lag_traj.top_total_nats.hie@hie"]["estimate"], 2.0, atol=1e-4)
+    assert np.isclose(stats["lag_traj.top_total_nats.healthy_bg@healthy_bg"]["estimate"], 1.0, atol=1e-4)
+    assert np.isclose(stats["lag_traj.rest_total_nats.hie@hie"]["estimate"], 0.2, atol=1e-4)
+    assert np.isclose(stats["lag_traj.top_peak_kl.hie@hie"]["estimate"], 24.0, atol=1e-4)
+    assert np.isclose(stats["lag_traj.top_peak_kl.healthy_bg@healthy_bg"]["estimate"], 16.0, atol=1e-4)
+    assert np.isclose(stats["lag_traj.top_band_short_share.hie@hie"]["estimate"], 1.0, atol=1e-4)
+    assert np.isclose(stats["lag_traj.top_band_immediate_share.healthy_bg@healthy_bg"]["estimate"], 1.0, atol=1e-4)
+    assert np.isclose(stats["lag_traj.top_band_short_nats.hie@hie"]["estimate"], 2.0, atol=1e-4)
+    assert np.isclose(stats["lag_traj.top_anchor_nonzero_frac.hie@hie"]["estimate"], 1.0, atol=1e-4)
+    assert np.isclose(stats["lag_traj.top_kld_scaled_lag.hie@hie"]["estimate"], 48.0, atol=1e-4)
+    assert np.isclose(stats["lag_traj.top_kld_scaled_lag.healthy_bg@healthy_bg"]["estimate"], 16.0, atol=1e-4)
+    assert np.isclose(stats["lag_traj.top_kld_scaled_lag.hie-healthy_bg@contrast"]["estimate"], 32.0, atol=1e-4)
+    assert np.isclose(stats["lag_traj.all_kld_scaled_lag.hie@hie"]["estimate"], 4.8, atol=1e-4)
+    assert np.isclose(stats["lag_traj.all_kld_scaled_lag.healthy_bg@healthy_bg"]["estimate"], 2.4, atol=1e-4)
+    assert np.isclose(stats["lag_traj.all_kld_scaled_lag.hie-healthy_bg@contrast"]["estimate"], 2.4, atol=1e-4)
+    assert np.isclose(stats["lag_traj.top_drift_kld_scaled_lag.hie@hie"]["estimate"], 4.0, atol=1e-4)
+    assert np.isclose(stats["lag_traj.top_drift_kld_scaled_lag.healthy_bg@healthy_bg"]["estimate"], 0.0, atol=1e-4)
 
-    dist_hie = payload["curves"]["lag_traj.dist_between.kl.hie-healthy_bg"]
-    assert np.allclose(dist_hie["wasserstein_s"], [4.5, 5.5, 6.5, 7.5, 8.5, 9.5, 10.5, 11.5], atol=1e-4)
+    curves = payload["curves"]
+    dist_hie = curves["lag_traj.dist_between.kl.hie-healthy_bg"]
+    assert np.allclose(dist_hie["wasserstein_s"], [4.5 + k for k in range(N_TTD30)], atol=1e-4)
     assert all(np.isclose(j, 1.0, atol=1e-4) for j in dist_hie["jensen_shannon"])
+
+    pcon_top = curves["lag_traj.prof_contrast.top_kl.hie-healthy_bg"]["y"][0]
+    assert np.isclose(pcon_top[6], 1.0, atol=1e-4) and np.isclose(pcon_top[4], -1.0, atol=1e-4)
+    ks_con_top = curves["lag_traj.kld_scaled_prof_contrast.top.hie-healthy_bg"]["y"][0]
+    assert np.isclose(ks_con_top[6], 2.0, atol=1e-4) and np.isclose(ks_con_top[4], -1.0, atol=1e-4)
+    ks_con_all = curves["lag_traj.kld_scaled_prof_contrast.all.hie-healthy_bg"]["y"][0]
+    assert np.isclose(ks_con_all[2], 0.3, atol=1e-4)
+    assert np.allclose(curves["lag_traj.ttd_contrast.top_centroid_kl.hie-healthy_bg"]["y"][0], [4.5 + k for k in range(N_TTD30)], atol=1e-4)
+    assert np.allclose(curves["lag_traj.ttd_contrast.top_kld_scaled_lag.hie-healthy_bg"]["y"][0], [25.0 + 2.0 * k for k in range(N_TTD30)], atol=1e-4)
+    ks_bt = curves["lag_traj.kld_scaled_between.top.hie-healthy_bg"]
+    assert np.allclose(ks_bt["signed_total_nats"], [1.0] * N_TTD30, atol=1e-4)
+    assert np.allclose(ks_bt["l1_nats"], [3.0] * N_TTD30, atol=1e-4)
+    assert np.asarray(curves["lag_traj.dist_ttd_diff.kl.hie-healthy_bg"]["density_diff"]).shape == (N_TTD30, L)
+    assert np.asarray(curves["lag_traj.kld_scaled_ttd_diff.top.hie-healthy_bg"]["density_nats_diff"]).shape == (N_TTD30, L)
+    assert np.asarray(curves["lag_traj.kld_scaled_ttd_diff.all.hie-healthy_bg"]["density_nats_diff"]).shape == (N_TTD30, L)
 
     for png in (
         "groups_class.png", "groups_ttd_by_class.png", "raw_peak_locked.png", "raw_class_ttd.png",
         "lag_traj_decile_profile.png", "lag_traj_ttd_by_mode.png",
         "lag_traj_distribution_ttd.png", "lag_traj_class_contrasts.png", "lag_traj_heads.png",
+        "lag_traj_kld_scaled.png", "lag_traj_features_by_class.png",
+        "lag_traj_features_ttd.png", "lag_traj_argmax_and_heads_kld.png",
+        "lag_traj_class_comparison_top_vs_kld_scaled.png",
+        "lag_traj_kld_scaled_ttd_by_mode.png",
+        "lag_traj_class_diff_ttd.png",
     ):
         assert (out / "figures" / png).stat().st_size > 0
     md_text = (out / "LAG_ANALYSIS.md").read_text()
-    assert "## lag_traj" in md_text and "lag_traj_ttd_by_mode.png" in md_text
+    for png in (
+        "lag_traj_ttd_by_mode.png",
+        "lag_traj_kld_scaled.png",
+        "lag_traj_features_by_class.png",
+        "lag_traj_features_ttd.png",
+        "lag_traj_argmax_and_heads_kld.png",
+        "lag_traj_class_comparison_top_vs_kld_scaled.png",
+        "lag_traj_kld_scaled_ttd_by_mode.png",
+        "lag_traj_class_diff_ttd.png",
+    ):
+        assert png in md_text, png
 
     # Sparse single-unknown-subgroup safety check (empty TTD bins must yield None and render cleanly).
     sparse_out = tmp_path / "sparse"
@@ -501,10 +597,10 @@ def test_figures_emit_new_diagnostic_panels_cleanly(tmp_path):
         row("clamp.pos", 0.3, [0.1, 0.5], ref=0.0),
         row("shift.kappa_h0", 0.85, [0.72, 0.95], ref=0.0),
         row("shift.kappa_h1", 0.42, [0.25, 0.60], ref=0.0),
-        row("groups.sg.>4h", 0.05, [0.01, 0.09], block="all"),
-        row("groups.sg.2-4h", 0.08, [0.03, 0.13], block="all"),
-        row("groups.sg.1-2h", 0.11, [0.05, 0.17], block="all"),
-        row("groups.sg.0-1h", 0.14, [0.07, 0.21], block="all"),
+        row("groups.sg.5.5-6h", 0.05, [0.01, 0.09], block="all"),
+        row("groups.sg.2.5-3h", 0.08, [0.03, 0.13], block="all"),
+        row("groups.sg.0.5-1h", 0.11, [0.05, 0.17], block="all"),
+        row("groups.sg.0-0.5h", 0.14, [0.07, 0.21], block="all"),
         row("groups.sg.hie-healthy_bg", -0.05, [-0.12, 0.02], block="contrast"),
         row("groups.sg.acidosis-healthy_bg", 0.01, [-0.04, 0.06], block="contrast"),
         row("events.first_open", 12.0, [8.0, 18.0], ref=0.0),
