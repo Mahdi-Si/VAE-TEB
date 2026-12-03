@@ -16,12 +16,15 @@ from pathlib import Path
 
 import numpy as np
 
-from .core import CLASSES, STEP_S, TIME_BINS, class_of
+from .core import CLASSES, N_TTD30, STEP_S, TIME_BINS, TTD_HALF_HOUR_BINS, class_of
 from .steps import AGES, GATE_OPEN, KAPPA_SHIFTS, L0, PLANT_STEPS, SHIFTS
 
 N_BOOT = 2000
 MIN_EVENTS = 5
 BIN_NAMES = [f"{int(a)}-{int(b)} min" for a, b in zip(TIME_BINS[:-1], TIME_BINS[1:])]
+TTD30_BIN_NAMES = [f"{a / 60:g}-{b / 60:g}h" for a, b in zip(TTD_HALF_HOUR_BINS[:-1], TTD_HALF_HOUR_BINS[1:])]
+TTD30_CENTRES_H = np.array([(a + b) / 120.0 for a, b in zip(TTD_HALF_HOUR_BINS[:-1], TTD_HALF_HOUR_BINS[1:])], dtype=float)
+META_KEYS = ("guid", "subgroup", "key", "kl_edges")
 CLOCK = "Seconds are on the stored clock of the shards."
 
 # Reference: checkpoint 369, lag study. Value, 95 % interval, n GUIDs, row of REF_SOURCE. The study's block
@@ -77,12 +80,13 @@ ARMS = (  # first matching prefix names the arm(s) a statistic is computed from
     ("events.peak_specific", "own UA minus surA"), ("events.", "own UA"),
     ("groups.slow", "own UA with slow channels from surA"), ("groups.sg", "own UA minus surA"), ("groups.", "own UA"),
     ("irf.plant", "IRF head, response planted after surA's UA"), ("irf.r_", "IRF head and lag attention, own UA"),
-    ("irf.", "IRF head, own UA"), ("raw.", "raw signals, no model"),
+    ("irf.", "IRF head, own UA"), ("lag_traj.", "own UA, lag trajectories"), ("raw.", "raw signals, no model"),
 )
 HEADLINE = ["gain.sg_rw", "gain.sg_all", "gain.sg_outside_rw", "gain.sg_surB_rw", "shift.F8", "shift.F32", "shift.W50", "shift.kappa_h0", "shift.kappa_h1",
             "shift.kappa_h2", "shift.kappa_h3", "heads.kl_share_main", "heads.shapley_main", "heads.short_loss_share",
             "clamp.pos", "clamp.static", "clamp.rev", "clock.omega_gate", "clock.omega_kl", "clock.omega_lag",
-            "clock.dip", "events.peak", "events.peak_0_180", "groups.slow", "raw.nadir", "raw.depth"]
+            "clock.dip", "events.peak", "events.peak_0_180", "groups.slow", "raw.nadir", "raw.depth",
+            "lag_traj.top_centroid_kl", "lag_traj.top_median_kl", "lag_traj.seg_top_centroid_kl", "lag_traj.top_vs_rest_centroid_delta"]
 READ = {
     "gain": "The specific gain is what the right UA adds over a wrong one. A value near zero with an interval "
             "that covers zero means the model does not use the recording's own UA for its forecast.",
@@ -101,6 +105,9 @@ READ = {
               "(with against without a blood-gas sample) shows how much a difference of selection alone gives.",
     "irf": "The gate of the IRF head should open with the own UA and stay shut with a wrong one. The gaps are "
            "the forecast gain of the head's mean shift. The planted rows check that a known delay is read back.",
+    "lag_traj": "Lag distributions on the pooled last-decile KLD anchors (`top`, >= 90th percentile across scored anchors), "
+                "compared with the per-segment top-10% companion (`seg_top`) and the complement (`rest`), tracked across 10 KL "
+                "deciles and 0.5-h bins up to delivery within each delivery mode (`no_cs` vs `cs`).",
     "raw": "A model-free yardstick: where the FHR is lowest after the UA peak of a contraction, in the raw "
            "signals. The model's timings can be read against it.",
 }
@@ -274,12 +281,105 @@ def shapley(v):
     return phi
 
 
+def _norm_dist(prof):
+    """Normalise non-negative weights along the trailing lag axis; zero or non-finite rows become NaN."""
+    a = np.asarray(prof, dtype=float)
+    a = np.where(np.isfinite(a) & (a > 0.0), a, 0.0)
+    tot = a.sum(axis=-1, keepdims=True)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.where(tot > 0.0, a / np.where(tot > 0.0, tot, 1.0), np.nan)
+
+
+def _dist_centroid_s(p, lags_s):
+    """Expected lag in seconds along the trailing axis of normalised distributions ``p``."""
+    p = np.asarray(p, dtype=float)
+    valid = np.isfinite(p).all(axis=-1)
+    c = (np.where(np.isfinite(p), p, 0.0) * np.asarray(lags_s, dtype=float)).sum(axis=-1)
+    return np.where(valid, c, np.nan)
+
+
+def _dist_quantile_s(p, lags_s, q):
+    """Interpolated quantile in seconds on discrete lag grid ``lags_s`` along the trailing axis."""
+    p = np.asarray(p, dtype=float)
+    lags_s = np.asarray(lags_s, dtype=float)
+    step = float(lags_s[1] - lags_s[0]) if len(lags_s) > 1 else STEP_S
+    flat = p.reshape(-1, p.shape[-1])
+    out = np.full(flat.shape[0], np.nan, dtype=float)
+    valid = np.isfinite(flat).all(axis=1)
+    if not valid.any():
+        return out.reshape(p.shape[:-1])
+    pv = flat[valid]
+    cum = np.cumsum(pv, axis=1)
+    cum = cum / np.maximum(cum[:, -1:], 1e-12)
+    idx = (cum >= q).argmax(axis=1)
+    rows = np.arange(len(pv))
+    prev = np.where(idx > 0, cum[rows, np.maximum(idx - 1, 0)], 0.0)
+    span = np.maximum(cum[rows, idx] - prev, 1e-12)
+    frac = np.clip((q - prev) / span, 0.0, 1.0)
+    val = (lags_s[idx] - 0.5 * step) + frac * step
+    out[valid] = np.clip(val, lags_s[0], lags_s[-1])
+    return out.reshape(p.shape[:-1])
+
+
+def _dist_entropy(p):
+    """Shannon entropy (nats) along the trailing axis of normalised distributions ``p``."""
+    p = np.asarray(p, dtype=float)
+    valid = np.isfinite(p).all(axis=-1)
+    pos = valid[..., None] & (p > 0.0)
+    ent = -(np.where(pos, p, 0.0) * np.log(np.where(pos, p, 1.0))).sum(axis=-1)
+    return np.where(valid, ent, np.nan)
+
+
+def _wasserstein_s(p, q, lags_s):
+    """1-Wasserstein distance in seconds between two discrete distributions on ``lags_s``."""
+    p, q = np.asarray(p, dtype=float), np.asarray(q, dtype=float)
+    if not (np.isfinite(p).all() and np.isfinite(q).all()):
+        return float("nan")
+    step = float(lags_s[1] - lags_s[0]) if len(lags_s) > 1 else STEP_S
+    return float(step * np.abs(np.cumsum(p) - np.cumsum(q)).sum())
+
+
+def _js_dist(p, q):
+    """Jensen-Shannon distance (base 2, in [0, 1]) between two distributions."""
+    p, q = np.asarray(p, dtype=float), np.asarray(q, dtype=float)
+    if not (np.isfinite(p).all() and np.isfinite(q).all()):
+        return float("nan")
+    m = 0.5 * (p + q)
+
+    def _kl2(a):
+        use = a > 0.0
+        return float((a[use] * np.log2(a[use] / m[use])).sum())
+
+    return float(np.sqrt(max(0.0, 0.5 * (_kl2(p) + _kl2(q)))))
+
+
+def _forward_slopes(vals_g_b, centres_h, min_bins=3):
+    """Per-recording OLS slope wrt forward labour time (``-centres_h``; positive rises toward delivery)."""
+    y = np.asarray(vals_g_b, dtype=float)
+    x = -np.asarray(centres_h, dtype=float)
+    slopes = np.full(y.shape[0], np.nan, dtype=float)
+    for g in range(y.shape[0]):
+        ok = np.isfinite(y[g])
+        if int(ok.sum()) < min_bins:
+            continue
+        xg, yg = x[ok], y[g, ok]
+        xc = xg - xg.mean()
+        denom = float((xc * xc).sum())
+        if denom > 0.0:
+            slopes[g] = float((xc * (yg - yg.mean())).sum() / denom)
+    return slopes
+
+
 class View:
     """The GUIDs of one step inside one block, with their bootstrap weights (row 0 = the sample itself)."""
 
     def __init__(self, d, mask=None, seed=0):
         mask = np.ones(len(d["guid"]), bool) if mask is None else mask
-        self.d = {k: v[mask] for k, v in d.items() if isinstance(v, np.ndarray) and v.shape[:1] == mask.shape}
+        self.d = {
+            k: v[mask]
+            for k, v in d.items()
+            if k not in ("key", "kl_edges") and isinstance(v, np.ndarray) and v.shape[:1] == mask.shape
+        }
         self.sub = self.d["subgroup"]
         self.n = int(mask.sum())
         names, code = np.unique(self.sub, return_inverse=True)
@@ -655,6 +755,29 @@ def stats_groups(d, R, C, hs):
             R.put(f"groups.{q}.{a}-{b}", "contrast", *_contrast(v, x, cls, cs, a, b), unit,
                   f"Difference of {txt}: {a} minus {b}, mean of the differences inside each delivery mode. "
                   + ("Placebo for how recordings were selected. " if b == "healthy_no_bg" else "") + "Differs from the study: no covariate adjustment.")
+    if cls is not None:
+        rev = [3, 2, 1, 0]
+        bin_labels = [BIN_NAMES[i] for i in rev]
+        ttd_meta = {
+            "sg": (1.0, "Specific gain (nats / cell)"),
+            "gate_open": (1.0, f"Share with gate >= {GATE_OPEN:g}"),
+            "kl": (1.0, "KL (nats / anchor)"),
+            "elag": (STEP_S, "Expected lag (s)"),
+        }
+        for q, arr in binq.items():
+            scale, ylabel = ttd_meta[q]
+            for mode, mbool in (("no_cs", False), ("cs", True)):
+                for c in CLASSES:
+                    m = (cls == c) & (cs == mbool)
+                    if not m.any():
+                        continue
+                    w = View(d, m)
+                    yb = arr[m][:, rev].astype(float) * scale
+                    C[f"groups.ttd_by_mode.{mode}.{q}.{c}"] = {
+                        **curve(np.arange(len(rev)), w.pool(yb), "Time before delivery", ylabel, [c]),
+                        "bin_labels": bin_labels,
+                        "n_guids": int(m.sum()),
+                    }
     if "g_slow" in d:
         for b, m in bl.items():
             w = View(d, m)
@@ -765,6 +888,224 @@ def stats_raw(d, R, C):
                 C["raw.ua.all"] = curve(AGES, v.pool(v["s"][:, 1] / v["n"][:, 1]), "s after the UA peak", "UA level, toco units")
 
 
+def stats_lag_traj(d, R, C, hs):
+    """Statistics and curve payloads for top-decile KLD lag distributions and 0.5-h delivery trajectories."""
+    bl, cls, cs = blocks_of(d)
+    v = View(d)
+    G = len(d["guid"])
+    L = d["prof_kl_top"].shape[-1]
+    lags_s = STEP_S * np.arange(L, dtype=float)
+    prof_keys = ("kl_top", "kl_rest", "kl_seg_top", "kl_all", "attn_top", "attn_rest", "attn_seg_top", "attn_all")
+    norm_whole = {k: _norm_dist(d[f"prof_{k}"]) for k in prof_keys if f"prof_{k}" in d}
+    norm_bin30 = {k: _norm_dist(d[f"prof_{k}@bin30"]) for k in prof_keys if f"prof_{k}@bin30" in d}
+
+    def _b_cent(k):
+        return _dist_centroid_s(norm_bin30[k], lags_s) if k in norm_bin30 else np.full((G, N_TTD30), np.nan)
+
+    def _b_quant(k, q):
+        return _dist_quantile_s(norm_bin30[k], lags_s, q) if k in norm_bin30 else np.full((G, N_TTD30), np.nan)
+
+    def _b_ent(k):
+        return _dist_entropy(norm_bin30[k]) if k in norm_bin30 else np.full((G, N_TTD30), np.nan)
+
+    top_cent_kl, top_cent_kl_b = _dist_centroid_s(norm_whole["kl_top"], lags_s), _b_cent("kl_top")
+    rest_cent_kl, rest_cent_kl_b = _dist_centroid_s(norm_whole["kl_rest"], lags_s), _b_cent("kl_rest")
+    seg_cent_kl, seg_cent_kl_b = _dist_centroid_s(norm_whole["kl_seg_top"], lags_s), _b_cent("kl_seg_top")
+    top_cent_at, top_cent_at_b = _dist_centroid_s(norm_whole["attn_top"], lags_s), _b_cent("attn_top")
+    seg_cent_at, seg_cent_at_b = _dist_centroid_s(norm_whole["attn_seg_top"], lags_s), _b_cent("attn_seg_top")
+    top_med_kl, top_med_kl_b = _dist_quantile_s(norm_whole["kl_top"], lags_s, 0.5), _b_quant("kl_top", 0.5)
+    rest_med_kl, rest_med_kl_b = _dist_quantile_s(norm_whole["kl_rest"], lags_s, 0.5), _b_quant("kl_rest", 0.5)
+    top_iqr_kl = _dist_quantile_s(norm_whole["kl_top"], lags_s, 0.75) - _dist_quantile_s(norm_whole["kl_top"], lags_s, 0.25)
+    top_iqr_kl_b = _b_quant("kl_top", 0.75) - _b_quant("kl_top", 0.25)
+    top_ent_kl, top_ent_kl_b = _dist_entropy(norm_whole["kl_top"]), _b_ent("kl_top")
+    top_rest_delta, top_rest_delta_b = top_cent_kl - rest_cent_kl, top_cent_kl_b - rest_cent_kl_b
+    top_frac = d["top_frac"].astype(float)
+    top_frac_b = d["top_frac@bin30"].astype(float) if "top_frac@bin30" in d else np.full((G, N_TTD30), np.nan)
+    drift_cent_kl = _forward_slopes(top_cent_kl_b, TTD30_CENTRES_H, min_bins=3)
+    drift_med_kl = _forward_slopes(top_med_kl_b, TTD30_CENTRES_H, min_bins=3)
+    drift_seg_kl = _forward_slopes(seg_cent_kl_b, TTD30_CENTRES_H, min_bins=3)
+
+    metrics = (
+        ("top_centroid_kl", top_cent_kl, top_cent_kl_b, "s",
+         "Centroid lag of the normalised KL-by-lag distribution on pooled last-decile KLD anchors (top 10 %; segment means pooled over GUIDs)."),
+        ("rest_centroid_kl", rest_cent_kl, rest_cent_kl_b, "s",
+         "Centroid lag of the normalised KL-by-lag distribution on non-top-decile anchors (bottom 90 % KLD)."),
+        ("seg_top_centroid_kl", seg_cent_kl, seg_cent_kl_b, "s",
+         "Centroid lag of the normalised KL-by-lag distribution on each segment's own top-10 % positive KLD anchors."),
+        ("top_centroid_attn", top_cent_at, top_cent_at_b, "s",
+         "Centroid lag of the head-mean attention distribution on pooled last-decile KLD anchors."),
+        ("seg_top_centroid_attn", seg_cent_at, seg_cent_at_b, "s",
+         "Centroid lag of the head-mean attention distribution on each segment's own top-10 % KLD anchors."),
+        ("top_median_kl", top_med_kl, top_med_kl_b, "s",
+         "Median lag (CDF 0.5) of the KL-by-lag distribution on pooled last-decile KLD anchors."),
+        ("rest_median_kl", rest_med_kl, rest_med_kl_b, "s",
+         "Median lag (CDF 0.5) of the KL-by-lag distribution on non-top-decile anchors."),
+        ("top_iqr_kl", top_iqr_kl, top_iqr_kl_b, "s",
+         "Inter-quartile range (Q75 - Q25) of the KL-by-lag distribution on pooled last-decile KLD anchors."),
+        ("top_entropy_kl", top_ent_kl, top_ent_kl_b, "nats",
+         "Shannon entropy of the normalised KL-by-lag distribution on pooled last-decile KLD anchors."),
+        ("top_vs_rest_centroid_delta", top_rest_delta, top_rest_delta_b, "s",
+         "Within-recording shift in KL-by-lag centroid: pooled top-decile KLD anchors minus complement (rest)."),
+        ("top_frac", top_frac, top_frac_b, "share",
+         "Share of valid anchors whose KLD reaches the pooled last decile (Q90 across all positive scored anchors)."),
+        ("top_drift_centroid_kl", drift_cent_kl, None, "s / h",
+         "Forward-time slope across 0.5-h delivery bins (>= 3 finite bins) of the top-decile KL centroid lag; positive = longer lag near delivery."),
+        ("top_drift_median_kl", drift_med_kl, None, "s / h",
+         "Forward-time slope across 0.5-h delivery bins (>= 3 finite bins) of the top-decile KL median lag."),
+        ("seg_top_drift_centroid_kl", drift_seg_kl, None, "s / h",
+         "Forward-time slope across 0.5-h delivery bins (>= 3 finite bins) of the per-segment top-10 % KL centroid lag."),
+    )
+    by_id = {mid: (x, xb, unit, defn) for mid, x, xb, unit, defn in metrics}
+
+    if "kl_edges" in d and len(d["kl_edges"]) >= 10 and np.isfinite(d["kl_edges"][9]):
+        q90 = float(d["kl_edges"][9])
+        R.put("lag_traj.kl_q90_threshold", "all", np.array([q90, q90]), G, "nats per anchor",
+              "Pooled 90th-percentile anchor KLD cutoff across all positive evaluated anchors.")
+
+    for b, m in bl.items():
+        w = View(d, m)
+        for mid, x, _xb, unit, defn in metrics:
+            R.put(f"lag_traj.{mid}", b, w.pool(x[m]), nfin(x[m]), unit, defn)
+
+    for mid in ("top_centroid_kl", "seg_top_centroid_kl", "top_median_kl", "top_centroid_attn", "top_frac"):
+        _, xb, unit, defn = by_id[mid]
+        for j, bname in enumerate(TTD30_BIN_NAMES):
+            R.put(f"lag_traj.{mid}.{bname}", "all", v.pool(xb[:, j]), nfin(xb[:, j]), unit, f"{defn} Bin {bname} before delivery.")
+
+    contrast_pairs = (("hie", "healthy_bg"), ("acidosis", "healthy_bg"), ("hie", "acidosis"), ("healthy_bg", "healthy_no_bg"))
+    if cls is not None:
+        for mid, x, _xb, unit, defn in metrics:
+            for c in CLASSES:
+                mc = cls == c
+                w = View(d, mc)
+                R.put(f"lag_traj.{mid}.{c}", c, w.pool(x[mc]), nfin(x[mc]), unit, f"{defn} {c} recordings.")
+            for mbool, mname in ((True, "cs"), (False, "no_cs")):
+                mm = cs == mbool
+                w = View(d, mm)
+                R.put(f"lag_traj.{mid}.{mname}", mname, w.pool(x[mm]), nfin(x[mm]), unit, f"{defn} Delivery mode {mname}.")
+        for mid in ("top_centroid_kl", "seg_top_centroid_kl", "top_median_kl", "top_iqr_kl",
+                    "top_entropy_kl", "top_centroid_attn", "top_vs_rest_centroid_delta", "top_frac", "top_drift_centroid_kl"):
+            x, _, unit, defn = by_id[mid]
+            for a, b in contrast_pairs:
+                R.put(f"lag_traj.{mid}.{a}-{b}", "contrast", *_contrast(v, x, cls, cs, a, b), unit,
+                      f"Difference of {defn.rstrip('.')}: {a} minus {b}, mean inside each delivery mode.")
+        for mid in ("top_centroid_kl", "seg_top_centroid_kl", "top_median_kl", "top_centroid_attn", "top_frac"):
+            _, xb, unit, defn = by_id[mid]
+            x_last = np.nanmean(xb[:, :2], axis=1)
+            for a, b in contrast_pairs:
+                R.put(f"lag_traj.{mid}.0_1h.{a}-{b}", "contrast", *_contrast(v, x_last, cls, cs, a, b), unit,
+                      f"Final hour (0-1 h before delivery) difference of {defn.rstrip('.')}: {a} minus {b}, mean inside each delivery mode.")
+
+    # Curve and matrix payloads ordered furthest-from-delivery on the left to delivery (0 h) on the right.
+    rev30 = list(range(N_TTD30 - 1, -1, -1))
+    x_h = (-TTD30_CENTRES_H[rev30]).tolist()
+    bin_labels_rev = [TTD30_BIN_NAMES[i] for i in rev30]
+    grp_masks = [(c, cls == c) for c in CLASSES if (cls == c).any()] if cls is not None else [("all", bl["all"])]
+
+    ttd_ids = ("top_centroid_kl", "seg_top_centroid_kl", "rest_centroid_kl",
+               "top_median_kl", "rest_median_kl", "top_centroid_attn", "seg_top_centroid_attn", "top_frac")
+    for mid in ttd_ids:
+        _, xb, unit, _ = by_id[mid]
+        for grp, gm in grp_masks:
+            wg = View(d, gm)
+            C[f"lag_traj.ttd_mode.all.{mid}.{grp}"] = {
+                **curve(x_h, wg.pool(xb[gm][:, rev30]), "Hours relative to delivery", unit, [grp]),
+                "bin_labels": bin_labels_rev, "n_guids": int(gm.sum()),
+            }
+        if cls is not None:
+            for mname, mbool in (("no_cs", False), ("cs", True)):
+                for c in CLASSES:
+                    m = (cls == c) & (cs == mbool)
+                    if not m.any():
+                        continue
+                    wm = View(d, m)
+                    C[f"lag_traj.ttd_mode.{mname}.{mid}.{c}"] = {
+                        **curve(x_h, wm.pool(xb[m][:, rev30]), "Hours relative to delivery", unit, [c]),
+                        "bin_labels": bin_labels_rev, "n_guids": int(m.sum()),
+                    }
+
+    band_src_map = (("top_kl", "kl_top"), ("seg_top_kl", "kl_seg_top"), ("rest_kl", "kl_rest"),
+                    ("top_attn", "attn_top"), ("seg_top_attn", "attn_seg_top"), ("rest_attn", "attn_rest"))
+    prof_boots = {}
+    for bs_name, nk in band_src_map:
+        if nk not in norm_whole:
+            continue
+        for grp, gm in grp_masks:
+            wg = View(d, gm)
+            pb = wg.pool(norm_whole[nk][gm])
+            prof_boots[(bs_name, grp)] = pb
+            C[f"lag_traj.prof_class.{bs_name}.{grp}"] = {
+                **curve(lags_s, pb, "Lag (s)", "Normalised density", [grp]),
+                "n_guids": int(gm.sum()),
+            }
+    if cls is not None:
+        ref_c = "healthy_bg" if (cls == "healthy_bg").any() else ("healthy_no_bg" if (cls == "healthy_no_bg").any() else None)
+        if ref_c is not None:
+            for bs_name, _ in band_src_map:
+                if (bs_name, ref_c) not in prof_boots:
+                    continue
+                for grp, gm in grp_masks:
+                    if grp == ref_c or (bs_name, grp) not in prof_boots:
+                        continue
+                    C[f"lag_traj.prof_diff.{bs_name}.{grp}"] = {
+                        **curve(lags_s, prof_boots[(bs_name, grp)] - prof_boots[(bs_name, ref_c)],
+                                "Lag (s)", f"Density delta vs {ref_c}", [grp]),
+                        "ref": ref_c, "n_guids": int(gm.sum()),
+                    }
+
+    if "prof_kl_decile" in d:
+        dec_kl = _norm_dist(d["prof_kl_decile"])
+        dec_at = _norm_dist(d["prof_attn_decile"]) if "prof_attn_decile" in d else None
+        for grp, gm in grp_masks:
+            wg = View(d, gm)
+            kl_mat = _norm_dist(wg.pool(dec_kl[gm])[0].reshape(10, L))
+            at_mat = _norm_dist(wg.pool(dec_at[gm])[0].reshape(10, L)) if dec_at is not None else None
+            C[f"lag_traj.decile_heatmap.{grp}"] = {
+                "lags_s": lags_s.tolist(),
+                "deciles": list(range(1, 11)),
+                "kl_edges": d["kl_edges"].tolist() if "kl_edges" in d else None,
+                "kl_density": kl_mat.tolist(),
+                "attn_density": at_mat.tolist() if at_mat is not None else None,
+                "n_guids": int(gm.sum()),
+            }
+
+    for src, nk in (("kl", "kl_top"), ("attn", "attn_top")):
+        if nk not in norm_bin30:
+            continue
+        arr = norm_bin30[nk][:, rev30, :]
+        for grp, gm in grp_masks:
+            wg = View(d, gm)
+            mat = _norm_dist(wg.pool(arr[gm])[0].reshape(N_TTD30, L))
+            med = _dist_quantile_s(mat, lags_s, 0.5)
+            C[f"lag_traj.dist_ttd.{src}.{grp}"] = {
+                "x_h": x_h, "bin_labels": bin_labels_rev, "lags_s": lags_s.tolist(),
+                "density": mat.tolist(), "median_s": med.tolist(), "n_guids": int(gm.sum()),
+            }
+        if cls is not None:
+            for a, b in contrast_pairs:
+                ka, kb = f"lag_traj.dist_ttd.{src}.{a}", f"lag_traj.dist_ttd.{src}.{b}"
+                if ka in C and kb in C:
+                    ma = np.asarray(C[ka]["density"], dtype=float)
+                    mb = np.asarray(C[kb]["density"], dtype=float)
+                    C[f"lag_traj.dist_between.{src}.{a}-{b}"] = {
+                        "x_h": x_h, "bin_labels": bin_labels_rev,
+                        "wasserstein_s": [_wasserstein_s(ma[k], mb[k], lags_s) for k in range(N_TTD30)],
+                        "jensen_shannon": [_js_dist(ma[k], mb[k]) for k in range(N_TTD30)],
+                    }
+
+    if "prof_h_top" in d and "prof_h_all" in d:
+        for which, key in (("top", "prof_h_top"), ("all", "prof_h_all")):
+            hn = _norm_dist(d[key])
+            M = hn.shape[1]
+            for m in range(M):
+                for grp, gm in grp_masks:
+                    wg = View(d, gm)
+                    C[f"lag_traj.heads.{which}.h{m}.{grp}"] = {
+                        **curve(lags_s, wg.pool(hn[gm, m]), "Lag (s)", "Attention density", [grp]),
+                        "n_guids": int(gm.sum()),
+                    }
+
+
 def _clean(x):
     """NaN and infinity -> None, so the JSON is strict."""
     if isinstance(x, dict):
@@ -794,7 +1135,7 @@ def guid_table(steps, path):
     for s, d in steps.items():
         cols = {"guid": d["guid"], "subgroup": d["subgroup"]}
         for k, v in d.items():
-            if not isinstance(v, np.ndarray) or v.shape[:1] != d["guid"].shape or k in ("guid", "subgroup") or "@" in k or v.dtype.kind not in "fiu":
+            if not isinstance(v, np.ndarray) or v.shape[:1] != d["guid"].shape or k in META_KEYS or "@" in k or v.dtype.kind not in "fiu":
                 continue
             flat = v.reshape(len(v), -1)
             if flat.shape[1] <= 16:
@@ -953,6 +1294,16 @@ def _fmt_short(x, unit=""):
     return f"{x:.4f}"
 
 
+def _farr(seq):
+    """Convert a JSON-clean float/None sequence to a float64 numpy array with NaNs."""
+    return np.asarray([np.nan if v is None else v for v in seq], dtype=float)
+
+
+def _is_fin_row(row):
+    """True when ``row`` carries a non-null finite estimate."""
+    return row is not None and row.get("estimate") is not None and np.isfinite(row["estimate"])
+
+
 def figures(curves, rows, out, hb, info=None):
     r"""Render publication-style diagnostic figures for the lag analysis into ``<out>/figures/``.
 
@@ -989,8 +1340,11 @@ def figures(curves, rows, out, hb, info=None):
     def save(fig, name, footer=CLOCK, bottom=0.055):
         if footer:
             _add_footer(fig, footer)
-            fig.tight_layout(rect=(0.0, bottom, 1.0, 1.0))
-        else:
+            if fig.get_constrained_layout():
+                fig.get_layout_engine().set(rect=(0.0, bottom, 1.0, 1.0))
+            else:
+                fig.tight_layout(rect=(0.0, bottom, 1.0, 1.0))
+        elif not fig.get_constrained_layout():
             fig.tight_layout()
         fig.savefig(fig_dir / name, dpi=300)
         plt.close(fig)
@@ -1415,22 +1769,31 @@ def figures(curves, rows, out, hb, info=None):
         # ------------------------------------------------------------------ 11. Groups by clinical class
         cl_rows = [
             r for r in rows
-            if r["step"] == "groups" and r["block"] in CLASSES and r["id"].split(".")[1] in ("sg", "gate_open")
+            if r["step"] == "groups" and r["block"] in CLASSES and r["id"].split(".")[1] in ("sg", "gate_open", "kl", "elag")
         ]
         if cl_rows:
-            fig, axs = plt.subplots(1, 2, figsize=(8.8, 3.6))
             panels = [
-                (axs[0], "sg", "Specific gain (nats / cell)", "Specific UA gain by clinical class", "a"),
-                (axs[1], "gate_open", f"Share with gate $\\geq {GATE_OPEN:g}$", "Gate-open share by clinical class", "b"),
+                ("sg", 1.0, "Specific gain (nats / cell)", "Specific UA gain by clinical class", "a"),
+                ("gate_open", 1.0, f"Share with gate $\\geq {GATE_OPEN:g}$", "Gate-open share by clinical class", "b"),
             ]
-            for ax, q, yl, title, letter in panels:
+            for q, sc, yl, title, letter in (
+                ("kl", 1.0, "KL (nats / anchor)", "KL per anchor by clinical class", "c"),
+                ("elag", STEP_S, "Expected lag (s)", "Main-head expected lag by clinical class", "d"),
+            ):
+                if any(_is_fin_row(by.get((f"groups.{q}.{c}", c))) for c in _CLASS_ORDER):
+                    panels.append((q, sc, yl, title, letter))
+            nrows, ncols = (2, 2) if len(panels) > 2 else (1, 2)
+            fig, axs = plt.subplots(nrows, ncols, figsize=(8.8 if nrows == 1 else 9.2, 3.6 if nrows == 1 else 6.4))
+            ax_flat = np.ravel(axs)
+            for idx_p, (q, sc, yl, title, letter) in enumerate(panels):
+                ax = ax_flat[idx_p]
                 ordered = [by.get((f"groups.{q}.{c}", c)) for c in _CLASS_ORDER]
-                keep = [(c, r) for c, r in zip(_CLASS_ORDER, ordered) if r is not None and np.isfinite(r["estimate"])]
+                keep = [(c, r) for c, r in zip(_CLASS_ORDER, ordered) if _is_fin_row(r)]
                 xs = np.arange(len(keep))
                 for k, (c, r) in enumerate(keep):
-                    clr = _CLASS_COLORS[c]
+                    yerr = [[d * sc for d in col] for col in _yerr(r)]
                     ax.errorbar(
-                        k, r["estimate"], yerr=_yerr(r), fmt="o", color=clr, ms=6.0,
+                        k, r["estimate"] * sc, yerr=yerr, fmt="o", color=_CLASS_COLORS[c], ms=6.0,
                         elinewidth=1.6, capsize=3.5, capthick=1.2, zorder=4,
                     )
                 ax.axhline(0.0, color=_COLOR_ZERO, lw=0.7, zorder=1)
@@ -1438,7 +1801,52 @@ def figures(curves, rows, out, hb, info=None):
                 ax.set_ylabel(yl)
                 ax.grid(axis="y", zorder=0)
                 _panel_title(ax, title, letter=letter)
+            for j in range(len(panels), len(ax_flat)):
+                ax_flat[j].axis("off")
             save(fig, "groups_class.png")
+
+        # ------------------------------------------------------------------ 11b. Groups TTD trajectories by mode and class
+        ttd_mode_keys = [k for k in curves if k.startswith("groups.ttd_by_mode.")]
+        if ttd_mode_keys:
+            modes = [m for m in ("no_cs", "cs") if any(k.startswith(f"groups.ttd_by_mode.{m}.") for k in ttd_mode_keys)]
+            q_list = [q for q in ("sg", "gate_open", "kl", "elag")
+                      if any(k.startswith(f"groups.ttd_by_mode.{m}.{q}.") for m in modes for k in ttd_mode_keys)]
+            if modes and q_list:
+                mode_titles = {"no_cs": "Vaginal delivery (no CS)", "cs": "Caesarean delivery (CS)"}
+                fig, axs = plt.subplots(len(q_list), len(modes),
+                                        figsize=(4.6 * len(modes) + 0.8, 2.55 * len(q_list) + 0.8),
+                                        sharex=True, sharey="row", squeeze=False)
+                sample_labels = None
+                for ri, q in enumerate(q_list):
+                    for ci, m in enumerate(modes):
+                        ax = axs[ri, ci]
+                        yl = ""
+                        for c in _CLASS_ORDER:
+                            p_c = curves.get(f"groups.ttd_by_mode.{m}.{q}.{c}")
+                            if not p_c:
+                                continue
+                            sample_labels = p_c.get("bin_labels") or sample_labels
+                            yl = p_c["ylabel"]
+                            xv = _farr(p_c["x"])
+                            yv, lov, hiv = _farr(p_c["y"][0]), _farr(p_c["lo"][0]), _farr(p_c["hi"][0])
+                            lbl = f"{_CLASS_LABELS[c].replace(chr(10), ' ')} ($n={p_c.get('n_guids', '?')}$)"
+                            ax.plot(xv, yv, "-o", ms=3.8, lw=1.7, color=_CLASS_COLORS[c], label=lbl, zorder=3)
+                            fin_ci = np.isfinite(lov) & np.isfinite(hiv)
+                            if fin_ci.any():
+                                ax.fill_between(xv, lov, hiv, color=_CLASS_COLORS[c], alpha=0.14, lw=0.0, zorder=2)
+                        if q == "sg":
+                            ax.axhline(0.0, color=_COLOR_ZERO, lw=0.7, zorder=1)
+                        ax.grid(axis="y", zorder=0)
+                        if ci == 0:
+                            ax.set_ylabel(yl)
+                        if ri == 0:
+                            _panel_title(ax, mode_titles.get(m, m), letter=chr(ord("a") + ci))
+                        if ri == 0 and ci == 0 and ax.get_legend_handles_labels()[0]:
+                            ax.legend(loc="best", fontsize=7.0, borderpad=0.3)
+                        if ri == len(q_list) - 1 and sample_labels:
+                            ax.set_xticks(np.arange(len(sample_labels)), sample_labels)
+                            ax.set_xlabel("Time before delivery (furthest -> closest)")
+                save(fig, "groups_ttd_by_class.png")
 
         # ------------------------------------------------------------------ 12. Time-to-delivery & contrasts (NEW)
         # Order bins furthest-from-delivery on the left to closest-to-delivery on the right
@@ -1540,6 +1948,338 @@ def figures(curves, rows, out, hb, info=None):
                     bbox={"boxstyle": "round,pad=0.3", "fc": "white", "ec": _COLOR_GRID},
                 )
             save(fig, "raw_peak_locked.png", footer="Model-free raw traces (4-s step means) aligned to detected contraction peaks.", bottom=0.045)
+
+        # ------------------------------------------------------------------ 14b. Raw nadir & depth by class and TTD
+        raw_cls = [(c, by.get((f"raw.nadir.{c}", c)), by.get((f"raw.depth.{c}", c)))
+                   for c in _CLASS_ORDER if _is_fin_row(by.get((f"raw.nadir.{c}", c))) or _is_fin_row(by.get((f"raw.depth.{c}", c)))]
+        raw_ttd_bins = list(reversed(BIN_NAMES))
+        raw_ttd = [(bn, by.get((f"raw.nadir.{bn.replace(' ', '')}", bn.replace(" ", ""))),
+                    by.get((f"raw.depth.{bn.replace(' ', '')}", bn.replace(" ", ""))))
+                   for bn in raw_ttd_bins]
+        raw_ttd = [item for item in raw_ttd if _is_fin_row(item[1]) or _is_fin_row(item[2])]
+        if raw_cls or raw_ttd:
+            ncols = int(bool(raw_cls)) + int(bool(raw_ttd))
+            fig, axs = plt.subplots(2, ncols, figsize=(4.8 * ncols + 0.6, 5.4), squeeze=False)
+            c_idx = 0
+            if raw_cls:
+                for ri, (metric_idx, yl, title, letter) in enumerate((
+                    (0, "Nadir timing (s after UA peak)", "FHR nadir timing by clinical class", "a"),
+                    (1, "Nadir depth (bpm vs. median)", "FHR nadir depth by clinical class", "c" if ncols == 2 else "b"),
+                )):
+                    ax = axs[ri, c_idx]
+                    keep = [(c, item[metric_idx]) for c, *item in raw_cls if _is_fin_row(item[metric_idx])]
+                    for k, (c, r) in enumerate(keep):
+                        ax.errorbar(k, r["estimate"], yerr=_yerr(r), fmt="o", color=_CLASS_COLORS[c],
+                                    ms=5.8, elinewidth=1.5, capsize=3.2, zorder=4)
+                    ax.set_xticks(np.arange(len(keep)), [f"{_CLASS_LABELS[c]}\n($n={r.get('n_guids', '?')}$)" for c, r in keep])
+                    ax.set_ylabel(yl)
+                    ax.grid(axis="y", zorder=0)
+                    _panel_title(ax, title, letter=letter)
+                c_idx += 1
+            if raw_ttd:
+                for ri, (metric_idx, yl, title, letter) in enumerate((
+                    (0, "Nadir timing (s after UA peak)", "FHR nadir timing vs. TTD", "b" if ncols == 2 else "a"),
+                    (1, "Nadir depth (bpm vs. median)", "FHR nadir depth vs. TTD", "d" if ncols == 2 else "b"),
+                )):
+                    ax = axs[ri, c_idx]
+                    keep = [(bn, x[1 + metric_idx]) for x in raw_ttd for bn in (x[0],) if _is_fin_row(x[1 + metric_idx])]
+                    xs = np.arange(len(keep))
+                    ax.plot(xs, [r["estimate"] for _, r in keep], color=_COLOR_PRIMARY, lw=1.7, zorder=3)
+                    for k, (_bn, r) in enumerate(keep):
+                        ax.errorbar(k, r["estimate"], yerr=_yerr(r), fmt="o", color=_COLOR_PRIMARY,
+                                    ms=5.2, elinewidth=1.4, capsize=3.0, zorder=4)
+                    ax.set_xticks(xs, [f"{bn}\n($n={r.get('n_guids', '?')}$)" for bn, r in keep])
+                    ax.set_ylabel(yl)
+                    ax.grid(axis="y", zorder=0)
+                    _panel_title(ax, title, letter=letter)
+            save(fig, "raw_class_ttd.png", footer="Model-free raw contraction-aligned FHR nadir timing and depth.", bottom=0.045)
+
+        # ------------------------------------------------------------------ 15. Lag trajectory: decile heatmaps & class profiles
+        dec_grps = [g for g in (*_CLASS_ORDER, "all") if f"lag_traj.decile_heatmap.{g}" in curves]
+        prof_grps = [g for g in (*_CLASS_ORDER, "all") if f"lag_traj.prof_class.top_kl.{g}" in curves]
+        if dec_grps or prof_grps:
+            grps = dec_grps or prof_grps
+            diff_grps = [g for g in _CLASS_ORDER if f"lag_traj.prof_diff.top_kl.{g}" in curves]
+            n_bot = 3 if diff_grps else 2
+            n_top = max(1, len(dec_grps))
+            fig = plt.figure(figsize=(max(9.6, 3.0 * n_top), 6.6 if dec_grps else 3.8), layout="constrained")
+            if dec_grps and prof_grps:
+                gs = fig.add_gridspec(2, 1, height_ratios=[1.1, 1.0], hspace=0.40)
+                top_gs = gs[0].subgridspec(1, n_top, wspace=0.22)
+                bot_gs = gs[1].subgridspec(1, n_bot, wspace=0.28)
+            elif dec_grps:
+                top_gs = fig.add_gridspec(1, n_top, wspace=0.22)
+                bot_gs = None
+            else:
+                top_gs = None
+                bot_gs = fig.add_gridspec(1, n_bot, wspace=0.28)
+
+            if top_gs is not None:
+                im_last = None
+                for ci, g in enumerate(dec_grps):
+                    ax = fig.add_subplot(top_gs[0, ci])
+                    p = curves[f"lag_traj.decile_heatmap.{g}"]
+                    mat = _farr([v for row in p["kl_density"] for v in row]).reshape(len(p["deciles"]), len(p["lags_s"]))
+                    masked = np.ma.masked_invalid(mat)
+                    cmap = plt.get_cmap("viridis").with_extremes(bad="#F3F4F6")
+                    lags = np.asarray(p["lags_s"], float)
+                    im_last = ax.imshow(
+                        masked, origin="lower", aspect="auto", cmap=cmap,
+                        extent=[lags[0] - 0.5 * STEP_S, lags[-1] + 0.5 * STEP_S, 0.5, len(p["deciles"]) + 0.5],
+                    )
+                    ax.axhline(9.5, color="white", ls="--", lw=1.1, zorder=4)
+                    ax.set_yticks([1, 3, 5, 7, 9, 10])
+                    ax.set_xlabel("Lag (s)")
+                    if ci == 0:
+                        ax.set_ylabel("KL decile (10 = top)")
+                    g_lbl = "All recordings" if g == "all" else _CLASS_LABELS[g].replace("\n", " ")
+                    _panel_title(ax, f"{g_lbl} ($n={p.get('n_guids', '?')}$)", letter=chr(ord("a") + ci))
+                if im_last is not None:
+                    fig.colorbar(im_last, ax=fig.axes[-n_top:], fraction=0.018, pad=0.02, label="Normalised KL share")
+
+            if bot_gs is not None:
+                base_ord = n_top if top_gs is not None else 0
+                ax0 = fig.add_subplot(bot_gs[0, 0])
+                ax1 = fig.add_subplot(bot_gs[0, 1])
+                for g in prof_grps:
+                    clr = _COLOR_PRIMARY if g == "all" else _CLASS_COLORS[g]
+                    g_lbl = "All" if g == "all" else _CLASS_LABELS[g].replace("\n", " ")
+                    for bs_nm, ls, lw, tag in (("top_kl", "-", 1.8, "top"), ("seg_top_kl", "--", 1.3, "seg_top"), ("rest_kl", ":", 1.1, "rest")):
+                        c = curves.get(f"lag_traj.prof_class.{bs_nm}.{g}")
+                        if not c:
+                            continue
+                        xv, yv = _farr(c["x"]), _farr(c["y"][0])
+                        ax0.plot(xv, yv, ls=ls, lw=lw, color=clr, label=g_lbl if bs_nm == "top_kl" else None, zorder=3 if ls == "-" else 2)
+                    for bs_nm, ls, lw in (("top_attn", "-", 1.8), ("seg_top_attn", "--", 1.3)):
+                        c = curves.get(f"lag_traj.prof_class.{bs_nm}.{g}")
+                        if not c:
+                            continue
+                        ax1.plot(_farr(c["x"]), _farr(c["y"][0]), ls=ls, lw=lw, color=clr, zorder=3 if ls == "-" else 2)
+                for ax_p, yl, ttl, sh in (
+                    (ax0, "Normalised KL density", "KL-by-lag profile (solid: top, dashed: seg_top, dotted: rest)", 0),
+                    (ax1, "Attention density", "Attention lag profile (solid: top, dashed: seg_top)", 1),
+                ):
+                    ax_p.set_xlabel("Lag (s)")
+                    ax_p.set_ylabel(yl)
+                    ax_p.grid(axis="y", zorder=0)
+                    _panel_title(ax_p, ttl, letter=chr(ord("a") + base_ord + sh))
+                if ax0.get_legend_handles_labels()[0]:
+                    ax0.legend(loc="best", fontsize=7.0, borderpad=0.3)
+                if diff_grps:
+                    ax2 = fig.add_subplot(bot_gs[0, 2])
+                    ref_nm = curves[f"lag_traj.prof_diff.top_kl.{diff_grps[0]}"].get("ref", "ref")
+                    for g in diff_grps:
+                        c = curves[f"lag_traj.prof_diff.top_kl.{g}"]
+                        xv, yv, lov, hiv = _farr(c["x"]), _farr(c["y"][0]), _farr(c["lo"][0]), _farr(c["hi"][0])
+                        ax2.plot(xv, yv, lw=1.7, color=_CLASS_COLORS[g], label=_CLASS_LABELS[g].replace("\n", " "), zorder=3)
+                        if np.isfinite(lov).any():
+                            ax2.fill_between(xv, lov, hiv, color=_CLASS_COLORS[g], alpha=0.14, lw=0.0, zorder=2)
+                    ax2.axhline(0.0, color=_COLOR_ZERO, lw=0.8, zorder=1)
+                    ax2.set_xlabel("Lag (s)")
+                    ax2.set_ylabel(f"Density delta vs {ref_nm}")
+                    ax2.grid(axis="y", zorder=0)
+                    _panel_title(ax2, f"Top-decile KL profile minus {ref_nm}", letter=chr(ord("a") + base_ord + 2))
+                    if ax2.get_legend_handles_labels()[0]:
+                        ax2.legend(loc="best", fontsize=7.0, borderpad=0.3)
+            save(fig, "lag_traj_decile_profile.png")
+
+        # ------------------------------------------------------------------ 16. Lag trajectory: 0.5-h TTD by mode and class
+        traj_keys = [k for k in curves if k.startswith("lag_traj.ttd_mode.")]
+        if traj_keys:
+            modes = [m for m in ("no_cs", "cs") if any(k.startswith(f"lag_traj.ttd_mode.{m}.") for k in traj_keys)]
+            if not modes:
+                modes = ["all"]
+            mode_titles = {"no_cs": "Vaginal delivery (no CS)", "cs": "Caesarean delivery (CS)", "all": "All recordings"}
+            row_specs = [
+                ("top_centroid_kl", "seg_top_centroid_kl", "KL centroid lag (s)", "KL centroid lag (solid: top, dashed: seg_top)"),
+                ("top_median_kl", "rest_median_kl", "KL median lag (s)", "KL median lag (solid: top, dashed: rest)"),
+                ("top_centroid_attn", "seg_top_centroid_attn", "Attention centroid lag (s)", "Attention centroid lag (solid: top, dashed: seg_top)"),
+                ("top_frac", None, "Top-decile share", "Share of anchors in pooled top KL decile"),
+            ]
+            fig, axs = plt.subplots(len(row_specs), len(modes),
+                                    figsize=(4.8 * len(modes) + 0.8, 2.35 * len(row_specs) + 0.9),
+                                    sharex=True, sharey="row", squeeze=False)
+            grps = [g for g in (*_CLASS_ORDER, "all") if any(f"lag_traj.ttd_mode.{m}.top_centroid_kl.{g}" in curves for m in modes)]
+            sample_labels, sample_x = None, None
+            for ri, (m_solid, m_dash, yl, ttl) in enumerate(row_specs):
+                for ci, m in enumerate(modes):
+                    ax = axs[ri, ci]
+                    for g in grps:
+                        clr = _COLOR_PRIMARY if g == "all" else _CLASS_COLORS[g]
+                        g_lbl = "All" if g == "all" else _CLASS_LABELS[g].replace("\n", " ")
+                        c_s = curves.get(f"lag_traj.ttd_mode.{m}.{m_solid}.{g}")
+                        if c_s:
+                            xv, yv, lov, hiv = _farr(c_s["x"]), _farr(c_s["y"][0]), _farr(c_s["lo"][0]), _farr(c_s["hi"][0])
+                            sample_x = xv
+                            sample_labels = c_s.get("bin_labels") or sample_labels
+                            ax.plot(xv, yv, "-o", ms=3.4, lw=1.7, color=clr,
+                                    label=f"{g_lbl} ($n={c_s.get('n_guids', '?')}$)" if ri == 0 else None, zorder=3)
+                            if (np.isfinite(lov) & np.isfinite(hiv)).any():
+                                ax.fill_between(xv, lov, hiv, color=clr, alpha=0.14, lw=0.0, zorder=2)
+                        if m_dash:
+                            c_d = curves.get(f"lag_traj.ttd_mode.{m}.{m_dash}.{g}")
+                            if c_d:
+                                ax.plot(_farr(c_d["x"]), _farr(c_d["y"][0]), "--", lw=1.25, color=clr, alpha=0.85, zorder=2)
+                    ax.grid(axis="y", zorder=0)
+                    if ci == 0:
+                        ax.set_ylabel(yl)
+                    if ri == 0:
+                        _panel_title(ax, mode_titles.get(m, m), letter=chr(ord("a") + ci))
+                    elif ci == 0:
+                        _panel_title(ax, ttl)
+                    if ri == 0 and ci == 0 and ax.get_legend_handles_labels()[0]:
+                        ax.legend(loc="best", fontsize=7.0, borderpad=0.3)
+                    if ri == len(row_specs) - 1 and sample_x is not None and sample_labels:
+                        ax.set_xticks(sample_x, sample_labels, rotation=28, ha="right")
+                        ax.set_xlabel("Time before delivery (0.5-h bins, furthest -> closest)")
+            save(fig, "lag_traj_ttd_by_mode.png")
+
+        # ------------------------------------------------------------------ 17. Lag trajectory: 2D Lag x TTD heatmaps
+        dttd_grps = [g for g in (*_CLASS_ORDER, "all") if f"lag_traj.dist_ttd.kl.{g}" in curves or f"lag_traj.dist_ttd.attn.{g}" in curves]
+        if dttd_grps:
+            srcs = [s for s in ("kl", "attn") if any(f"lag_traj.dist_ttd.{s}.{g}" in curves for g in dttd_grps)]
+            fig, axs = plt.subplots(len(srcs), len(dttd_grps),
+                                    figsize=(max(4.4, 3.1 * len(dttd_grps) + 1.0), 3.0 * len(srcs) + 0.8),
+                                    sharex=True, sharey=True, squeeze=False, layout="constrained")
+            src_titles = {"kl": "KL-by-lag density", "attn": "Attention lag density"}
+            for ri, src in enumerate(srcs):
+                im_row = None
+                for ci, g in enumerate(dttd_grps):
+                    ax = axs[ri, ci]
+                    p = curves.get(f"lag_traj.dist_ttd.{src}.{g}")
+                    if not p:
+                        ax.axis("off")
+                        continue
+                    mat = _farr([v for row in p["density"] for v in row]).reshape(len(p["x_h"]), len(p["lags_s"])).T
+                    masked = np.ma.masked_invalid(mat)
+                    cmap = plt.get_cmap("magma").with_extremes(bad="#F3F4F6")
+                    xv, lags, med = _farr(p["x_h"]), np.asarray(p["lags_s"], float), _farr(p["median_s"])
+                    dx = 0.5 * (xv[1] - xv[0]) if len(xv) > 1 else 0.25
+                    im_row = ax.imshow(
+                        masked, origin="lower", aspect="auto", cmap=cmap,
+                        extent=[xv[0] - dx, xv[-1] + dx, lags[0] - 0.5 * STEP_S, lags[-1] + 0.5 * STEP_S],
+                    )
+                    fin_m = np.isfinite(med)
+                    if fin_m.any():
+                        ax.plot(xv[fin_m], med[fin_m], "-o", color="white", lw=1.6, ms=3.5,
+                                markeredgecolor=_COLOR_INK, markeredgewidth=0.6, label="Median lag", zorder=4)
+                    g_lbl = "All" if g == "all" else _CLASS_LABELS[g].replace("\n", " ")
+                    _panel_title(ax, f"{g_lbl} ({src_titles[src]}, $n={p.get('n_guids', '?')}$)",
+                                 letter=chr(ord("a") + ri * len(dttd_grps) + ci))
+                    if ci == 0:
+                        ax.set_ylabel("Lag (s)")
+                    if ri == len(srcs) - 1:
+                        ax.set_xticks(xv, p["bin_labels"], rotation=28, ha="right")
+                        ax.set_xlabel("Time before delivery (0.5-h bins)")
+                    if ri == 0 and ci == 0 and fin_m.any():
+                        ax.legend(loc="upper left", fontsize=7.0)
+                if im_row is not None:
+                    fig.colorbar(im_row, ax=axs[ri, :], fraction=0.02, pad=0.02, label="Normalised density")
+            save(fig, "lag_traj_distribution_ttd.png")
+
+        # ------------------------------------------------------------------ 18. Lag trajectory: class contrasts, distances & drift
+        con_specs = [
+            ("lag_traj.top_centroid_kl.hie-healthy_bg", "KL centroid: HIE − Healthy (BG)", _CLASS_COLORS["hie"]),
+            ("lag_traj.top_centroid_kl.acidosis-healthy_bg", "KL centroid: Acidosis − Healthy (BG)", _CLASS_COLORS["acidosis"]),
+            ("lag_traj.top_centroid_kl.hie-acidosis", "KL centroid: HIE − Acidosis", _COLOR_PRIMARY),
+            ("lag_traj.top_centroid_kl.healthy_bg-healthy_no_bg", "KL centroid placebo: BG − no BG", _COLOR_NULL),
+            ("lag_traj.seg_top_centroid_kl.hie-healthy_bg", "Seg-top KL centroid: HIE − Healthy (BG)", _CLASS_COLORS["hie"]),
+            ("lag_traj.top_centroid_kl.0_1h.hie-healthy_bg", "0–1h KL centroid: HIE − Healthy (BG)", _COLOR_CONTRAST),
+            ("lag_traj.top_centroid_kl.0_1h.acidosis-healthy_bg", "0–1h KL centroid: Acidosis − Healthy (BG)", _CLASS_COLORS["acidosis"]),
+            ("lag_traj.top_median_kl.0_1h.hie-healthy_bg", "0–1h KL median: HIE − Healthy (BG)", _COLOR_TEAL),
+        ]
+        con_entries = [(by.get((sid, "contrast")), lbl, clr, None) for sid, lbl, clr in con_specs]
+        has_con = any(_is_fin_row(e[0]) for e in con_entries)
+        drift_rows = [(c, by.get((f"lag_traj.top_drift_centroid_kl.{c}", c)))
+                      for c in _CLASS_ORDER if _is_fin_row(by.get((f"lag_traj.top_drift_centroid_kl.{c}", c)))]
+        dist_pairs = [
+            ("hie-healthy_bg", "HIE vs. Healthy (BG)", _CLASS_COLORS["hie"]),
+            ("acidosis-healthy_bg", "Acidosis vs. Healthy (BG)", _CLASS_COLORS["acidosis"]),
+            ("hie-acidosis", "HIE vs. Acidosis", _COLOR_PRIMARY),
+            ("healthy_bg-healthy_no_bg", "Placebo: BG vs. no BG", _COLOR_NULL),
+        ]
+        present_dist = [(p_key, lbl, clr, curves[f"lag_traj.dist_between.kl.{p_key}"])
+                        for p_key, lbl, clr in dist_pairs if f"lag_traj.dist_between.kl.{p_key}" in curves]
+        if has_con or drift_rows or present_dist:
+            fig, axs = plt.subplots(2, 2, figsize=(10.2, 6.4))
+            ax_con, ax_drift, ax_w, ax_js = axs[0, 0], axs[0, 1], axs[1, 0], axs[1, 1]
+            if has_con:
+                draw_hforest(ax_con, con_entries, "Lag difference (s)", vlines=(0.0,), show_ref=False)
+                _panel_title(ax_con, "Within-mode class contrasts (top decile)", letter="a")
+            else:
+                ax_con.axis("off")
+            if drift_rows:
+                for k, (c, r) in enumerate(drift_rows):
+                    ax_drift.errorbar(k, r["estimate"], yerr=_yerr(r), fmt="o", color=_CLASS_COLORS[c],
+                                      ms=5.8, elinewidth=1.5, capsize=3.2, zorder=4)
+                ax_drift.axhline(0.0, color=_COLOR_ZERO, lw=0.8, ls="--")
+                ax_drift.set_xticks(np.arange(len(drift_rows)),
+                                    [f"{_CLASS_LABELS[c]}\n($n={r.get('n_guids', '?')}$)" for c, r in drift_rows])
+                ax_drift.set_ylabel("Forward slope (s / h)")
+                ax_drift.grid(axis="y", zorder=0)
+                _panel_title(ax_drift, "Within-recording lag drift toward delivery", letter="b")
+            else:
+                ax_drift.axis("off")
+            if present_dist:
+                for _pk, lbl, clr, payload in present_dist:
+                    xv = _farr(payload["x_h"])
+                    ax_w.plot(xv, _farr(payload["wasserstein_s"]), "-o", ms=3.4, lw=1.7, color=clr, label=lbl, zorder=3)
+                    ax_js.plot(xv, _farr(payload["jensen_shannon"]), "-o", ms=3.4, lw=1.7, color=clr, label=lbl, zorder=3)
+                bin_lbls = present_dist[0][3]["bin_labels"]
+                xv0 = _farr(present_dist[0][3]["x_h"])
+                ax_w.set_xticks(xv0, bin_lbls, rotation=28, ha="right")
+                ax_js.set_xticks(xv0, bin_lbls, rotation=28, ha="right")
+                ax_w.set_ylabel("1-Wasserstein distance (s)")
+                ax_js.set_ylabel("Jensen-Shannon distance")
+                ax_w.set_xlabel("Time before delivery (0.5-h bins)")
+                ax_js.set_xlabel("Time before delivery (0.5-h bins)")
+                ax_w.grid(axis="y", zorder=0)
+                ax_js.grid(axis="y", zorder=0)
+                _panel_title(ax_w, "Between-class lag shift (1-Wasserstein)", letter="c")
+                _panel_title(ax_js, "Between-class distribution separation (JS)", letter="d")
+                ax_w.legend(loc="best", fontsize=7.0, borderpad=0.3)
+            else:
+                ax_w.axis("off")
+                ax_js.axis("off")
+            save(fig, "lag_traj_class_contrasts.png")
+
+        # ------------------------------------------------------------------ 19. Lag trajectory: per-head lag profiles
+        head_keys = [k for k in curves if k.startswith("lag_traj.heads.top.")]
+        if head_keys:
+            head_ids = sorted({k.split(".")[3] for k in head_keys}, key=lambda s: int(s[1:]))
+            grps = [g for g in (*_CLASS_ORDER, "all") if f"lag_traj.heads.top.{head_ids[0]}.{g}" in curves]
+            ref_g = "healthy_bg" if "healthy_bg" in grps else ("healthy_no_bg" if "healthy_no_bg" in grps else None)
+            fig, axs = plt.subplots(2, len(head_ids), figsize=(3.2 * len(head_ids) + 0.8, 5.2), sharex=True, squeeze=False)
+            for ci, hid in enumerate(head_ids):
+                ax_top, ax_bot = axs[0, ci], axs[1, ci]
+                for g in grps:
+                    clr = _COLOR_PRIMARY if g == "all" else _CLASS_COLORS[g]
+                    g_lbl = "All" if g == "all" else _CLASS_LABELS[g].replace("\n", " ")
+                    ct = curves.get(f"lag_traj.heads.top.{hid}.{g}")
+                    ca = curves.get(f"lag_traj.heads.all.{hid}.{g}")
+                    if ct:
+                        ax_top.plot(_farr(ct["x"]), _farr(ct["y"][0]), "-", lw=1.7, color=clr, label=g_lbl if ci == 0 else None, zorder=3)
+                    if ca:
+                        ax_top.plot(_farr(ca["x"]), _farr(ca["y"][0]), "--", lw=1.2, color=clr, alpha=0.8, zorder=2)
+                    if ref_g and g != ref_g and ct and f"lag_traj.heads.top.{hid}.{ref_g}" in curves:
+                        cref = curves[f"lag_traj.heads.top.{hid}.{ref_g}"]
+                        ax_bot.plot(_farr(ct["x"]), _farr(ct["y"][0]) - _farr(cref["y"][0]), "-", lw=1.6, color=clr, label=g_lbl if ci == 0 else None, zorder=3)
+                    elif len(grps) == 1 and ct and ca:
+                        ax_bot.plot(_farr(ct["x"]), _farr(ct["y"][0]) - _farr(ca["y"][0]), "-", lw=1.6, color=_COLOR_CONTRAST, label="top − all" if ci == 0 else None, zorder=3)
+                ax_bot.axhline(0.0, color=_COLOR_ZERO, lw=0.8)
+                ax_top.grid(axis="y", zorder=0)
+                ax_bot.grid(axis="y", zorder=0)
+                _panel_title(ax_top, f"Head {hid[1:]} (solid: top, dashed: all)", letter=chr(ord("a") + ci))
+                _panel_title(ax_bot, f"Head {hid[1:]}: " + (f"delta vs {ref_g}" if ref_g and len(grps) > 1 else "top minus all"))
+                ax_bot.set_xlabel("Lag (s)")
+                if ci == 0:
+                    ax_top.set_ylabel("Attention density")
+                    ax_bot.set_ylabel("Density difference")
+                    if ax_top.get_legend_handles_labels()[0]:
+                        ax_top.legend(loc="best", fontsize=7.0)
+                    if ax_bot.get_legend_handles_labels()[0]:
+                        ax_bot.legend(loc="best", fontsize=7.0)
+            save(fig, "lag_traj_heads.png")
     return made
 
 
@@ -1558,7 +2298,8 @@ def _build(out, info):
     hs = main_head(steps)
     for name, fn in (("gain", stats_gain), ("shift", stats_shift), ("heads", stats_heads), ("clamp", stats_clamp),
                      ("clock", lambda d, R, C: stats_clock(d, R, C, hs)), ("events", stats_events),
-                     ("groups", lambda d, R, C: stats_groups(d, R, C, hs)), ("irf", stats_irf), ("raw", stats_raw)):
+                     ("groups", lambda d, R, C: stats_groups(d, R, C, hs)), ("irf", stats_irf),
+                     ("lag_traj", lambda d, R, C: stats_lag_traj(d, R, C, hs)), ("raw", stats_raw)):
         if name in steps:
             fn(steps[name], R, C)
     hb = "adverse" if any(r["block"] == "adverse" and r["n_guids"] > 0 for r in R) else "all"
@@ -1622,7 +2363,7 @@ def _build(out, info):
             ref = r["reference"] or {"value": None, "ci95": None}
             L.append(f"| `{sid}` ({r['unit']}) | {_fmt(r['estimate'], r['unit'])} | {_ci(r['ci95'], r['unit'])} | {r['n_guids']} | "
                      f"{_fmt(ref['value'], r['unit']) if ref['value'] is not None else ''} | {_ci(ref['ci95'], r['unit'])} | {verdict(r)} |")
-    for name in ("gain", "shift", "heads", "clamp", "clock", "events", "groups", "irf", "raw"):
+    for name in ("gain", "shift", "heads", "clamp", "clock", "events", "groups", "irf", "lag_traj", "raw"):
         rs = [r for r in R if r["step"] == name]
         if not rs:
             continue

@@ -31,7 +31,9 @@ from teb_vae.lag_attn_transformer_cfs.eval.lag_analysis.steps import (  # noqa: 
 
 def parse(argv=None):
     p = argparse.ArgumentParser(prog="python -m teb_vae.lag_attn_transformer_cfs.eval.lag_analysis", description=__doc__)
-    p.add_argument("--checkpoint", required=True)
+    p.add_argument("--checkpoint", default=None)
+    p.add_argument("--report-only", action="store_true",
+                   help="rebuild lag_analysis.json, LAG_ANALYSIS.md, guid_table.csv and figures from <out>/steps/*.npz with no checkpoint")
     p.add_argument("--shards", nargs="+", help="shard files or globs; all of them are evaluated as one set; "
                    "default: the run's own test shards (dataset_config.vae_test_datasets of the resolved config)")
     p.add_argument("--stats", help="normalisation statistics the model was fitted with; "
@@ -59,7 +61,7 @@ def sha256(path):
     return h.hexdigest()
 
 
-def save_progress(path, meta, accs, secs, batches, segments, elapsed):
+def save_progress(path, meta, accs, secs, batches, segments, elapsed, kl_edges=None):
     """Write the per-segment sums and counts of every pending step for the segments done so far, with
     what identifies the run. Written under a temporary name and renamed, so a kill cannot corrupt it."""
     arrays = {}
@@ -69,7 +71,9 @@ def save_progress(path, meta, accs, secs, batches, segments, elapsed):
             if acc.c[k] is not None:
                 arrays[f"{s}|c|{k}"] = acc.c[k][:segments]
     state = {"meta": meta, "batches": batches, "segments": segments, "seconds": secs, "elapsed": elapsed,
-             "binned": {s: sorted(acc.binned) for s, acc in accs.items()}}
+             "binned": {s: sorted(acc.binned) for s, acc in accs.items()},
+             "no_split": {s: sorted(acc.no_split) for s, acc in accs.items()},
+             "kl_edges": None if kl_edges is None else np.asarray(kl_edges, float).tolist()}
     tmp = path.with_name(path.name + ".tmp")
     with open(tmp, "wb") as f:
         np.savez_compressed(f, state=json.dumps(state), **arrays)
@@ -97,6 +101,7 @@ def load_progress(path, meta, accs):
                 (accs[s].s if kind == "s" else accs[s].c)[k] = full
             for s, acc in accs.items():
                 acc.binned = set(state["binned"][s])
+                acc.no_split = set(state.get("no_split", {}).get(s, []))
                 acc.c.update({k: None for k in acc.s if k not in acc.c})
     except (OSError, ValueError, KeyError) as err:
         print(f"progress file ignored: it cannot be read ({err})", flush=True)
@@ -104,6 +109,7 @@ def load_progress(path, meta, accs):
             acc.s.clear()
             acc.c.clear()
             acc.binned = set()
+            acc.no_split = set()
         return None
     return state
 
@@ -153,10 +159,56 @@ def mean_query(run, ds, rows, ghalf, batch_size):
     return q if cnt.min() > 0 else q[[int(cnt.argmax())] * 2]              # one half empty (tiny runs): use the other
 
 
+def kl_quantiles(run, ds, rows, batch_size, num_workers):
+    """Pooled decile edges (11 values) of per-anchor total KL across all evaluated anchors with >= 1 key."""
+    task, model, device = run["task"], run["model"], run["device"]
+    loader = core.make_loader(ds, rows, rows, rows, batch_size, num_workers, donors=False)
+    chunks = []
+    for b, _, _ in loader:
+        b = task.transfer_batch_to_device(b, device, 0)
+        inputs = list(task._build_forward_inputs(b))
+        with torch.no_grad():
+            out = model(*inputs)
+        anchors = out["anchor_index"]
+        a0, A = int(anchors[0, 0]), anchors.shape[1]
+        sl = slice(a0, a0 + A)
+        mu_p, lv_p = out["mu_prior"][:, sl], out["logvar_prior"][:, sl]
+        mu_q, lv_q = out["mu_post"][:, sl], out["logvar_post"][:, sl]
+        kl_tot = 0.5 * ((mu_q - mu_p) ** 2 / lv_p.exp() + lv_p - lv_q + (lv_q - lv_p).exp() - 1.0).sum(-1)
+        inputs += [None] * (10 - len(inputs))
+        u, v, rm = inputs[2], inputs[5], inputs[6]
+        km = out.get("source_key_mask")
+        km = None if km is None else km.bool()
+        if km is None and v is not None:
+            km = model.source_key_mask(v, model.build_lag_mask(u.shape[1], u.device), u.dtype).bool()
+        kept = model.build_lag_mask(u.shape[1], u.device).bool()[None]
+        if km is not None and getattr(model, "source_mask_mode", "hard") == "hard":
+            kept = kept & km
+        if rm is not None:
+            kept = kept & ~rm.bool()
+        ak = kept.any(-1)[:, sl].expand(len(u), -1)
+        vals = kl_tot[ak & torch.isfinite(kl_tot) & (kl_tot > 0)].detach().float().cpu().numpy()
+        if vals.size:
+            chunks.append(vals)
+    if not chunks:
+        return np.zeros(11, dtype=np.float64)
+    pooled = np.concatenate(chunks)
+    return np.quantile(pooled, np.linspace(0.0, 1.0, 11)).astype(np.float64)
+
+
 def main(argv=None):
     args = parse(argv)
     t_start = time.time()
     out = Path(args.out)
+    if args.report_only:
+        info_path = out / "run_info.json"
+        info = json.loads(info_path.read_text()) if info_path.exists() else {}
+        rows_out = report.build(out, info)
+        print(f"{len(rows_out)} statistics written to {out}")
+        print(f"data without figures copied to {pack_for_sending(out)}")
+        return 0
+    if not args.checkpoint:
+        raise SystemExit("--checkpoint is required unless --report-only is given.")
     (out / "steps").mkdir(parents=True, exist_ok=True)
     device = torch.device(args.device)
     run_data = core.dataset_config(args.config, args.checkpoint)
@@ -184,6 +236,8 @@ def main(argv=None):
     minutes = -(ix["epoch"][rows] + centre) / 60.0
     tbin = np.digitize(minutes, core.TIME_BINS) - 1
     tbin[(tbin < 0) | (tbin > 3)] = -1
+    tbin30 = np.digitize(minutes, core.TTD_HALF_HOUR_BINS) - 1
+    tbin30[(tbin30 < 0) | (tbin30 >= core.N_TTD30)] = -1
     half = np.zeros(len(rows), int)
     for g in range(len(guids)):
         idx = np.flatnonzero(gidx == g)
@@ -256,6 +310,11 @@ def main(argv=None):
         if args.force and progress.exists():
             progress.unlink()
         state = load_progress(progress, meta, accs) or {"batches": 0, "segments": 0, "seconds": secs, "elapsed": 0.0}
+        if "lag_traj" in pending:
+            if state.get("kl_edges") is not None:
+                run["kl_edges"] = np.asarray(state["kl_edges"], dtype=np.float64)
+            else:
+                run["kl_edges"] = kl_quantiles(run, ds, rows, args.batch_size, args.num_workers)
         k0, done, before = state["batches"], state["segments"], state["elapsed"]
         secs = dict(state["seconds"])
         total = -(-len(rows) // args.batch_size)
@@ -278,15 +337,20 @@ def main(argv=None):
             if k % args.save_every == 0 or k == total:
                 el = time.time() - t0
                 if k < total:
-                    save_progress(progress, meta, accs, secs, k, done, before + el)
+                    save_progress(progress, meta, accs, secs, k, done, before + el, kl_edges=run.get("kl_edges"))
                 print(f"batch {k}/{total} ({done}/{len(rows)} segments), {before + el:.0f} s elapsed, "
                       f"about {el / (k - k0) * (total - k):.0f} s left", flush=True)
             if k == args.stop_after_batches:
                 raise SystemExit(f"stopped after batch {k} (--stop-after-batches); run the same command to resume")
         for s in pending:
-            arrays = accs[s].finish(gidx, len(guids), tbin, half)
+            arrays = accs[s].finish(gidx, len(guids), tbin, half, tbin30=tbin30)
+            if s == "lag_traj":
+                arrays["kl_edges"] = np.asarray(run["kl_edges"], dtype=np.float64)
             np.savez_compressed(out / "steps" / f"{s}.npz", guid=guids.astype(str), subgroup=sub_of.astype(str), key=key, **arrays)
             seconds[s] = round(secs[s], 1)
+        if "kl_edges" in run:
+            info["kl_decile_edges"] = [float(x) for x in run["kl_edges"]]
+            info["kl_q90_threshold"] = float(run["kl_edges"][9])
         progress.unlink(missing_ok=True)
         seconds["loading and bookkeeping"] = round(before + time.time() - t0 - sum(secs.values()), 1)
         info["peak_gpu_memory_mb"] = round(torch.cuda.max_memory_allocated(device) / 2 ** 20) if device.type == "cuda" else None

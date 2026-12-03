@@ -126,7 +126,225 @@ def test_run_args_become_the_command_line_the_parser_reads():
     assert args.batch_size == 16 and args.config is None
 
 
-ALL_STEPS = ("gain", "shift", "heads", "clamp", "clock", "events", "groups", "raw")
+def test_progress_saves_kl_edges_and_no_split_roundtrip(tmp_path) -> None:
+    """``save_progress`` / ``load_progress`` preserves ``kl_edges`` and ``no_split`` across resume."""
+    import numpy as np
+
+    from teb_vae.lag_attn_transformer_cfs.eval.lag_analysis import __main__ as cli
+    from teb_vae.lag_attn_transformer_cfs.eval.lag_analysis.steps import SPLIT_BY, Acc
+
+    acc = Acc(6, SPLIT_BY["lag_traj"])
+    acc.no_split.update({"prof_h_top", "prof_kl_decile"})
+    acc._add("prof_kl_decile", np.array([0, 1]), np.ones((2, 10, 4)), np.ones((2, 10, 4)))
+    edges = np.linspace(0.1, 2.5, 11)
+    meta = {"run": "unit"}
+    path = tmp_path / "progress.state"
+    cli.save_progress(path, meta, {"lag_traj": acc}, {"lag_traj": 1.0}, 1, 2, 1.0, kl_edges=edges)
+
+    acc2 = Acc(6, SPLIT_BY["lag_traj"])
+    state = cli.load_progress(path, meta, {"lag_traj": acc2})
+    assert state is not None
+    assert acc2.no_split == {"prof_h_top", "prof_kl_decile"}
+    assert np.allclose(state["kl_edges"], edges)
+    assert np.allclose(acc2.s["prof_kl_decile"][:2], 1.0)
+
+
+def test_lag_traj_multi_class_delivery_modes_and_analytic_accuracy(tmp_path) -> None:
+    """Eight subgroups, 11 GUIDs (guarding ``kl_edges``), exact shifts/slopes, strict JSON and all new PNGs."""
+    import json
+    import numpy as np
+
+    from teb_vae.lag_attn_transformer_cfs.eval.lag_analysis import report
+    from teb_vae.lag_attn_transformer_cfs.eval.lag_analysis.core import N_TTD30, STEP_S
+
+    out = tmp_path / "synthetic"
+    (out / "steps").mkdir(parents=True)
+    # 11 GUIDs intentionally matching len(kl_edges) so View/guid_table must not slice kl_edges as per-GUID.
+    subs = np.array([
+        "healthy_no_bg_no_cs", "healthy_no_bg_cs",
+        "healthy_bg_no_cs", "healthy_bg_cs",
+        "acidosis_no_cs", "acidosis_cs",
+        "hie_no_cs", "hie_no_cs", "hie_cs", "hie_cs", "hie_cs",
+    ], dtype=str)
+    guids = np.array([f"G{i:02d}" for i in range(len(subs))], dtype=str)
+    G, L, M = len(guids), 10, 2
+
+    def _one_hot(idx):
+        p = np.zeros(L, dtype=np.float32)
+        p[idx] = 1.0
+        return p
+
+    prof_kl_top = np.zeros((G, L), dtype=np.float32)
+    prof_kl_rest = np.zeros((G, L), dtype=np.float32)
+    prof_kl_seg_top = np.zeros((G, L), dtype=np.float32)
+    prof_kl_all = np.zeros((G, L), dtype=np.float32)
+    prof_attn_top = np.zeros((G, L), dtype=np.float32)
+    prof_attn_rest = np.zeros((G, L), dtype=np.float32)
+    prof_attn_seg_top = np.zeros((G, L), dtype=np.float32)
+    prof_attn_all = np.zeros((G, L), dtype=np.float32)
+    prof_kl_top_b30 = np.full((G, N_TTD30, L), np.nan, dtype=np.float32)
+    prof_attn_top_b30 = np.full((G, N_TTD30, L), np.nan, dtype=np.float32)
+    prof_kl_rest_b30 = np.full((G, N_TTD30, L), np.nan, dtype=np.float32)
+    prof_kl_seg_top_b30 = np.full((G, N_TTD30, L), np.nan, dtype=np.float32)
+    prof_attn_seg_top_b30 = np.full((G, N_TTD30, L), np.nan, dtype=np.float32)
+
+    centres_h = (np.arange(N_TTD30) * 0.5 + 0.25)
+    for g, s in enumerate(subs):
+        is_adv = s.startswith("hie") or s.startswith("acidosis")
+        top_idx = 6 if is_adv else 4   # 24 s vs 16 s -> +8 s shift
+        prof_kl_top[g] = _one_hot(top_idx)
+        prof_kl_seg_top[g] = _one_hot(top_idx)
+        prof_kl_rest[g] = _one_hot(1)   # 4 s -> top - rest = 20 s (adverse) / 12 s (healthy)
+        prof_kl_all[g] = _one_hot(2)
+        prof_attn_top[g] = _one_hot(top_idx)
+        prof_attn_seg_top[g] = _one_hot(top_idx)
+        prof_attn_rest[g] = _one_hot(1)
+        prof_attn_all[g] = _one_hot(2)
+        for b in range(N_TTD30):
+            if is_adv:
+                # Exact +2.0 s/h forward drift around 24 s: place weights between lags 5..7
+                target_s = 24.0 + 2.0 * (-(centres_h[b]) + 2.0)
+                hi_i = min(L - 1, max(1, int(np.ceil(target_s / STEP_S))))
+                lo_i = hi_i - 1
+                w_hi = np.clip((target_s - lo_i * STEP_S) / STEP_S, 0.0, 1.0)
+                prof_kl_top_b30[g, b, lo_i] = 1.0 - w_hi
+                prof_kl_top_b30[g, b, hi_i] = w_hi
+            else:
+                prof_kl_top_b30[g, b] = _one_hot(4)
+            prof_attn_top_b30[g, b] = prof_kl_top_b30[g, b]
+            prof_kl_rest_b30[g, b] = _one_hot(1)
+            prof_kl_seg_top_b30[g, b] = prof_kl_top_b30[g, b]
+            prof_attn_seg_top_b30[g, b] = prof_kl_top_b30[g, b]
+
+    prof_dec = np.zeros((G, 10, L), dtype=np.float32)
+    prof_dec[:, :9, 1] = 1.0
+    prof_dec[:, 9, 6] = 1.0
+    prof_h_top = np.zeros((G, M, L), dtype=np.float32)
+    prof_h_top[:, 0, 5] = 1.0
+    prof_h_top[:, 1, 2] = 1.0
+    kl_edges = np.linspace(0.05, 1.5, 11, dtype=np.float64)
+
+    np.savez_compressed(
+        out / "steps" / "lag_traj.npz",
+        guid=guids, subgroup=subs, key="unitkey", kl_edges=kl_edges,
+        kl_all=np.full(G, 0.3, np.float32), kl_top=np.full(G, 1.4, np.float32),
+        kl_rest=np.full(G, 0.1, np.float32), kl_seg_top=np.full(G, 1.2, np.float32),
+        top_frac=np.full(G, 0.1, np.float32),
+        **{"top_frac@bin30": np.full((G, N_TTD30), 0.1, np.float32)},
+        prof_kl_top=prof_kl_top, prof_kl_rest=prof_kl_rest, prof_kl_seg_top=prof_kl_seg_top, prof_kl_all=prof_kl_all,
+        prof_attn_top=prof_attn_top, prof_attn_rest=prof_attn_rest, prof_attn_seg_top=prof_attn_seg_top, prof_attn_all=prof_attn_all,
+        **{
+            "prof_kl_top@bin30": prof_kl_top_b30, "prof_attn_top@bin30": prof_attn_top_b30,
+            "prof_kl_rest@bin30": prof_kl_rest_b30, "prof_kl_seg_top@bin30": prof_kl_seg_top_b30,
+            "prof_attn_seg_top@bin30": prof_attn_seg_top_b30,
+        },
+        prof_kl_decile=prof_dec, prof_attn_decile=prof_dec,
+        prof_h_top=prof_h_top, prof_h_all=prof_h_top,
+    )
+    np.savez_compressed(
+        out / "steps" / "groups.npz",
+        guid=guids, subgroup=subs, key="unitkey",
+        gm=np.full(G, 0.05, np.float32), gs=np.full(G, 0.02, np.float32), open=np.full(G, 0.5, np.float32),
+        kl=np.full(G, 0.4, np.float32), elag=np.stack([np.full(G, 4.0, np.float32), np.full(G, 2.0, np.float32)], 1),
+        **{
+            "gm@bin": np.full((G, 4), 0.05, np.float32),
+            "gs@bin": np.full((G, 4), 0.02, np.float32),
+            "open@bin": np.full((G, 4), 0.5, np.float32),
+            "kl@bin": np.full((G, 4), 0.4, np.float32),
+            "elag@bin": np.stack([np.full((G, 4), 4.0, np.float32), np.full((G, 4), 2.0, np.float32)], 2),
+        },
+    )
+    np.savez_compressed(
+        out / "steps" / "heads.npz",
+        guid=guids, subgroup=subs, key="unitkey",
+        kl=np.stack([np.full(G, 1.0, np.float32), np.full(G, 0.2, np.float32)], 1),
+        kl0=np.zeros((G, 2), np.float32),
+        elag=np.stack([np.full(G, 4.0, np.float32), np.full(G, 2.0, np.float32)], 1),
+        m_short=np.full((G, 2), 0.8, np.float32),
+        drift=np.zeros((G, 2), np.float32),
+        ho_m=np.zeros((G, 4), np.float32),
+        ho_s=np.zeros((G, 4), np.float32),
+    )
+    from teb_vae.lag_attn_transformer_cfs.eval.lag_analysis.steps import AGES
+
+    n_ages = len(AGES)
+    r_s = np.zeros((G, 2, n_ages), dtype=np.float32)
+    r_n = np.ones((G, 2, n_ages), dtype=np.float32)
+    dip_age_hie = np.exp(-0.5 * ((AGES - 28.0) / 8.0) ** 2)
+    dip_age_hl = np.exp(-0.5 * ((AGES - 20.0) / 8.0) ** 2)
+    for g, s in enumerate(subs):
+        dip = dip_age_hie if s.startswith("hie") else dip_age_hl
+        r_s[g, 0] = -4.0 * dip
+        r_s[g, 1] = np.exp(-0.5 * (AGES / 6.0) ** 2)
+    np.savez_compressed(
+        out / "steps" / "raw.npz",
+        guid=guids, subgroup=subs, key="unitkey",
+        r_s=r_s, r_n=r_n, r_ev=np.full(G, 10.0, np.float32),
+        **{
+            "r_s@bin": np.repeat(r_s[:, None, :, :], 4, axis=1),
+            "r_n@bin": np.repeat(r_n[:, None, :, :], 4, axis=1),
+            "r_ev@bin": np.full((G, 4), 10.0, np.float32),
+        },
+    )
+
+    report.build(out, {"checkpoint": {"path": "unit.ckpt"}, "variant": "synthetic", "n_guids": G, "n_segments": G})
+
+    def _refuse(tok):
+        raise ValueError(f"Non-strict JSON constant: {tok}")
+
+    payload = json.loads((out / "lag_analysis.json").read_text(), parse_constant=_refuse)
+    stats = payload["statistics"]
+    assert np.isclose(stats["lag_traj.top_centroid_kl.hie@hie"]["estimate"], 24.0, atol=1e-4)
+    assert np.isclose(stats["lag_traj.top_centroid_kl.healthy_bg@healthy_bg"]["estimate"], 16.0, atol=1e-4)
+    assert np.isclose(stats["lag_traj.top_centroid_kl.hie-healthy_bg@contrast"]["estimate"], 8.0, atol=1e-4)
+    assert np.isclose(stats["lag_traj.top_vs_rest_centroid_delta.hie@hie"]["estimate"], 20.0, atol=1e-4)
+    assert np.isclose(stats["lag_traj.top_drift_centroid_kl.hie@hie"]["estimate"], 2.0, atol=1e-4)
+    assert np.isclose(stats["lag_traj.top_drift_centroid_kl.healthy_bg@healthy_bg"]["estimate"], 0.0, atol=1e-4)
+
+    dist_hie = payload["curves"]["lag_traj.dist_between.kl.hie-healthy_bg"]
+    assert np.allclose(dist_hie["wasserstein_s"], [4.5, 5.5, 6.5, 7.5, 8.5, 9.5, 10.5, 11.5], atol=1e-4)
+    assert all(np.isclose(j, 1.0, atol=1e-4) for j in dist_hie["jensen_shannon"])
+
+    for png in (
+        "groups_class.png", "groups_ttd_by_class.png", "raw_peak_locked.png", "raw_class_ttd.png",
+        "lag_traj_decile_profile.png", "lag_traj_ttd_by_mode.png",
+        "lag_traj_distribution_ttd.png", "lag_traj_class_contrasts.png", "lag_traj_heads.png",
+    ):
+        assert (out / "figures" / png).stat().st_size > 0
+    md_text = (out / "LAG_ANALYSIS.md").read_text()
+    assert "## lag_traj" in md_text and "lag_traj_ttd_by_mode.png" in md_text
+
+    # Sparse single-unknown-subgroup safety check (empty TTD bins must yield None and render cleanly).
+    sparse_out = tmp_path / "sparse"
+    (sparse_out / "steps").mkdir(parents=True)
+    nan_b30 = np.full((1, N_TTD30, L), np.nan, dtype=np.float32)
+    nan_b30[:, 0] = _one_hot(3)
+    np.savez_compressed(
+        sparse_out / "steps" / "lag_traj.npz",
+        guid=np.array(["S0"], dtype=str), subgroup=np.array(["custom_shard"], dtype=str),
+        key="k0", kl_edges=kl_edges,
+        kl_all=np.array([0.3], np.float32), kl_top=np.array([1.2], np.float32),
+        kl_rest=np.array([0.1], np.float32), kl_seg_top=np.array([1.0], np.float32),
+        top_frac=np.array([0.1], np.float32),
+        **{"top_frac@bin30": np.full((1, N_TTD30), np.nan, np.float32)},
+        prof_kl_top=prof_kl_top[:1], prof_kl_rest=prof_kl_rest[:1],
+        prof_kl_seg_top=prof_kl_seg_top[:1], prof_kl_all=prof_kl_all[:1],
+        prof_attn_top=prof_attn_top[:1], prof_attn_rest=prof_attn_rest[:1],
+        prof_attn_seg_top=prof_attn_seg_top[:1], prof_attn_all=prof_attn_all[:1],
+        **{
+            "prof_kl_top@bin30": nan_b30, "prof_attn_top@bin30": nan_b30,
+            "prof_kl_rest@bin30": nan_b30, "prof_kl_seg_top@bin30": nan_b30,
+            "prof_attn_seg_top@bin30": nan_b30,
+        },
+        prof_kl_decile=prof_dec[:1], prof_attn_decile=prof_dec[:1],
+        prof_h_top=prof_h_top[:1], prof_h_all=prof_h_top[:1],
+    )
+    report.build(sparse_out, {"checkpoint": {"path": "unit.ckpt"}, "variant": "sparse", "n_guids": 1, "n_segments": 1})
+    sparse_json = json.loads((sparse_out / "lag_analysis.json").read_text(), parse_constant=_refuse)
+    assert sparse_json["statistics"]["lag_traj.top_drift_centroid_kl@all"]["estimate"] is None
+
+
+ALL_STEPS = ("gain", "shift", "heads", "clamp", "clock", "events", "groups", "lag_traj", "raw")
 
 
 def test_a_healthy_only_run_heads_on_all_reads_past_the_reward_window_and_fabricates_nothing(tmp_path):
@@ -142,6 +360,15 @@ def test_a_healthy_only_run_heads_on_all_reads_past_the_reward_window_and_fabric
     argv = _argv(checkpoint, shard, out, ALL_STEPS)
 
     assert main(argv) == 0
+
+    for png in list((out / "figures").glob("*.png")):
+        png.unlink()
+    (out / "lag_analysis.json").unlink()
+    (out / "LAG_ANALYSIS.md").unlink()
+    assert main(["--report-only", "--out", str(out)]) == 0
+    assert (out / "lag_analysis.json").exists()
+    assert (out / "LAG_ANALYSIS.md").exists()
+    assert (out / "figures" / "lag_traj_decile_profile.png").exists()
 
     result = json.loads((out / "lag_analysis.json").read_text())
     stats = result["statistics"]

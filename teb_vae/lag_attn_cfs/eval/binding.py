@@ -42,6 +42,7 @@ from teb_vae.lag_attn_cfs.eval.analyses import lag_clocks as lag_clocks_analysis
 from teb_vae.lag_attn_cfs.eval.analyses import lag_high_kl as lag_high_kl_analysis
 from teb_vae.lag_attn_cfs.eval.analyses import lag_kld_scaled as lag_kld_scaled_analysis
 from teb_vae.lag_attn_cfs.eval.analyses import occlusion as occlusion_analysis
+from teb_vae.lag_attn_cfs.eval.analyses import readout_ml as readout_ml_analysis
 from teb_vae.lag_attn_cfs.eval.analyses import recording_traces as recording_traces_analysis
 from teb_vae.lag_attn_cfs.eval.analyses import samples as samples_analysis
 from teb_vae.lag_attn_cfs.eval.analyses import source_null as source_null_analysis
@@ -325,6 +326,9 @@ EXTRA_ANALYSES: Dict[str, Any] = {
     # Last of the extras: it is the only one whose input is a file another step wrote, the
     # kept-axis channel map, so it reads rather than produces.
     "spectral_skill": spectral_skill_analysis.run_spectral_skill_analysis,
+    # Classical-ML clustering, classification, and delivery-horizon trajectory over model readouts
+    # (recording-level CV; optionally joins ``lag_high_kl`` and ``spectral_skill`` tables).
+    "readout_ml": readout_ml_analysis.run_readout_ml_analysis,
     # After every analysis whose table it joins: ``attribution_bands.pdf`` draws the occlusion
     # deltas from ``occlusion`` and the band skill from ``spectral_skill``, read off disk, so
     # registered before them it drew neither on a fresh run directory. Selection never reorders,
