@@ -918,7 +918,7 @@ The posterior applies the effective gate $g^{\mathrm{eff}}_t = g_t\,o_t$. Two an
 
 ## High-KL anchor figures
 
-The `lag_high_kl` analysis (`analyses/lag_high_kl.py`) selects anchors by KL or by forecast gain and writes these figures into `lag_high_kl/`. The anchor bands are `high`, `rest`, `top` and `gain` (`ANCHOR_BANDS`). The pooled thresholds are in `lag_high_kl_thresholds.csv`.
+The `lag_high_kl` analysis (`analyses/lag_high_kl.py`) selects anchors by KL or by forecast gain and writes these figures into `lag_high_kl/`. The anchor bands are `high`, `rest`, `top`, `gain`, and `seg_top` (`ANCHOR_BANDS`). The pooled thresholds (and per-segment median threshold for `seg_top`) are in `lag_high_kl_thresholds.csv`.
 
 ### `lag_high_kl/lag_high_kl_selection.pdf`
 
@@ -1082,6 +1082,34 @@ The title carries the Holm-adjusted Kruskal–Wallis $p$ across classes. `lag_hi
 - The gain-weighted profile reweights the same attention, so it can only redistribute mass that the model already placed.
 - Panel 4 compares the observational and the interventional readings for this checkpoint only.
 
+### `lag_high_kl/lag_high_kl_time_to_delivery_top_decile.pdf` and `lag_high_kl/lag_high_kl_second_stage_top_decile.pdf`
+
+**Purpose.** Follow the lag structure of anchors in the **last decile of KLD** (`top`, pooled $\ge 90\%$ quantile) beside the companion per-segment top-$10\%$ (`seg_top`) selection along both clinical clocks.
+
+**What it shows.** Per-class heatmaps of the `top`-band KL attribution share by window and lag (shared colour scale), followed by four trajectory panels (medians and IQRs): `top_anchor_frac` (dashed `high_anchor_frac`), `top_lag_centroid_kl_s` (dashed `seg_top_lag_centroid_kl_s`), `top_lag_centroid_attn_s` (dashed `seg_top_lag_centroid_attn_s`), and `top_pred_gap_nats` (dashed `rest_pred_gap_nats`).
+
+### `lag_high_kl/lag_high_kl_time_to_delivery_top_decile_windows.pdf` and `lag_high_kl/lag_high_kl_second_stage_top_decile_windows.pdf`
+
+**Purpose.** Test per-window class differences on the last-decile (`top`) readouts (`top_anchor_frac`, `hist_centroid_s`, `hist_median_s`, `hist_iqr_s`, `hist_entropy_nats`), written to `lag_high_kl_top_decile_significance.csv` and `lag_high_kl_top_decile_pairwise.csv` without expanding the `high`-band Holm families.
+
+### `lag_high_kl/lag_high_kl_time_to_delivery_top_decile_histogram.pdf` and `lag_high_kl/lag_high_kl_second_stage_top_decile_histogram.pdf`
+
+**Purpose.** Compare full lag distributions of the last-decile (`top`, plus `seg_top` companion) anchors across classes and windows, with density violins, per-class ridges, and $1$-Wasserstein / Jensen–Shannon distances on the `top` band's KL-weighted profiles.
+
+### `lag_high_kl/lag_high_kl_time_to_delivery_top_decile_drift.pdf` and `lag_high_kl/lag_high_kl_second_stage_top_decile_drift.pdf`
+
+**Purpose.** Within-recording trajectories and forward-time drift slopes (s/h or nats/h toward delivery) for `top`-band `hist_median_s`, `hist_iqr_s`, and `hist_entropy_nats`, matching `lag_high_kl_top_decile_drift.csv` and `lag_high_kl_top_decile_drift_summary.csv`.
+
+### `lag_high_kl/lag_high_kl_top_decile_subgroup_histogram.pdf`
+
+**Purpose.** Whole-population lag distributions of the `top` band across classes and their subgroups (`lag_high_kl_top_decile_subgroup_histogram.csv`), parallel to `lag_high_kl_subgroup_histogram.pdf`.
+
+### `lag_high_kl/lag_high_kl_time_to_delivery_delivery_mode.pdf` and `lag_high_kl/lag_high_kl_second_stage_delivery_mode.pdf`
+
+**Purpose.** Compare clinical class trajectories stratified by delivery mode (`no_cs` left, `cs` right; `lag_high_kl_delivery_mode_trajectory.csv`) and within-delivery-mode class contrasts (`lag_high_kl_delivery_mode_contrasts.csv`, including the `healthy_bg` vs `healthy_no_bg` placebo contrast when all four classes are resolved from subgroups).
+
+**What it shows.** Four rows: top-decile KL centroid (solid `top`, dashed `seg_top`), top-decile KL median lag, top-decile anchor share, and within-mode class contrasts (mean difference and $95\%$ recording-bootstrap CI). Both delivery columns share one $y$ range per row.
+
 ---
 
 ## Spectral-skill figure
@@ -1150,6 +1178,38 @@ Each heatmap's colour axis sits in its own column, so all rows span the same hou
 ### The interactive page: `recording_traces/<class>/<guid>_<subgroup>_trace.html`
 
 **What it shows.** The same trace as a plotly page (plotly.js from its CDN), written by `traces_html.py`. It shows the raw FHR and UP on top, then every model row, on one shared zoomable time axis relative to delivery. Each series is painted onto a uniform grid in `epoch` order. Where a dataset stores overlapping segments, the later segment overwrites the earlier one, and a break is an empty stretch. The lag map and, on the lag-slot cell, the bounded mean update use a logarithmic colour scale (a signed log for the update), ticked in the panel's own units.
+
+---
+
+## Readout ML figures
+
+The `readout_ml` analysis (`analyses/readout_ml.py`) aggregates all model-generated readouts (never latent states directly, and never recording-length or clinical labels as inputs) to **recording level** (`guid`), runs unsupervised clustering, supervised recording-level cross-validation across five readout families (`forecast`, `kld_coupling`, `latent`, `lag_attention`, `trajectory`), and time-to-delivery horizon classification (`0–4 h`). It writes CSV/JSON tables and six figures into `readout_ml/`.
+
+### `readout_ml/readout_ml_unsupervised.pdf`
+
+**Purpose.** Check whether unlabeled recordings separate in model-readout space, and audit whether clusters align with clinical classes or confounders (`cs` vs `no_cs`, blood-gas sampling).
+
+**What it shows.** PCA projection coloured by clinical class (panel **a**) and discovered cluster with delivery-mode markers (panel **b**), cluster clinical compositions (panel **c**), and Silhouette, subsample stability ARI, and adverse-vs-healthy NMI across cluster counts $K$ (panel **d**).
+
+### `readout_ml/readout_ml_cluster_profiles.pdf`
+
+**Purpose.** Show which model readout families distinguish each unsupervised cluster (mean standardised $z$-scores per cluster across top separating features grouped by family).
+
+### `readout_ml/readout_ml_family_ablation.pdf`
+
+**Purpose.** Compare out-of-fold AUROC ($95\%$ stratified bootstrap CI) across single readout families (`forecast`, `kld_coupling`, `latent`, `lag_attention`, `trajectory`), combined static (`all_static`), and combined trajectory (`all_with_trajectory`) across `logistic_l2`, `random_forest`, and `hist_gbdt` (panel **a**), alongside clinical, within-delivery-mode (`no_cs` and `cs`), and negative-control (`healthy_bg` vs `healthy_no_bg`) audits (panel **b**).
+
+### `readout_ml/readout_ml_roc_pr.pdf`
+
+**Purpose.** Out-of-fold ROC and Precision–Recall curves for `adverse_vs_healthy` and `hie_vs_healthy`, comparing `all_with_trajectory`, `all_static`, and `forecast`-only.
+
+### `readout_ml/readout_ml_ttd_trajectory.pdf`
+
+**Purpose.** Track readout classification AUROC as delivery approaches (`3–4 h` to `0–1 h` left to right): all-available and matched-GUID cohort curves (panel **a**), within delivery mode `no_cs` vs `cs` (panel **b**), strictly causal cumulative cutoffs observing only segments before a decision cutoff (panel **c**), and per-family TTD trajectories (panel **d**).
+
+### `readout_ml/readout_ml_feature_importance.pdf`
+
+**Purpose.** Rank top model readouts by out-of-fold permutation importance ($\Delta\text{AUROC}$) coloured by readout family with univariate recording AUROC annotations (panel **a**) and signed standardised L2 logistic coefficients (panel **b**).
 
 ---
 

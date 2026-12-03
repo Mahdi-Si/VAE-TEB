@@ -32,6 +32,8 @@ MAX_EDGES = 40                # caliper-eligible donors kept per recipient (spee
 CLASSES = ("acidosis", "hie", "healthy_bg", "healthy_no_bg")
 SUBGROUPS = tuple(f"{c}_{m}" for c in CLASSES for m in ("cs", "no_cs"))
 TIME_BINS = (0.0, 30.0, 60.0, 120.0, 240.0)    # minutes before delivery
+TTD_HALF_HOUR_BINS = (0.0, 30.0, 60.0, 90.0, 120.0, 150.0, 180.0, 210.0, 240.0)
+N_TTD30 = len(TTD_HALF_HOUR_BINS) - 1
 
 
 # ----------------------------------------------------------------------------- checkpoint and data

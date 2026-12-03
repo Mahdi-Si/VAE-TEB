@@ -330,8 +330,83 @@ def test_the_headline_block_resolves_on_the_fixture(tmp_path) -> None:
 # =================================================================================================
 # The artifacts, and the refusals
 # =================================================================================================
+def test_seg_top_selects_per_segment_top_decile_and_handles_zero_kl_segment() -> None:
+    """``seg_top`` picks each positive segment's own top 10% even below pooled ``top``, and stays empty on zero-KL segments."""
+    # Segment 0: high KL [10..19]; Segment 1: positive low KL [0.1..1.0]; Segment 2: all zeros.
+    kl = np.concatenate([np.arange(10.0, 20.0), np.linspace(0.1, 1.0, 10), np.zeros(10)])
+    sample_rows = np.repeat(np.arange(3), 10)
+    pop = types.SimpleNamespace(kl=kl, gain=np.zeros_like(kl), sample_rows=sample_rows)
+    thresholds = analysis.band_thresholds(pop)
+    top_band = next(b for b in analysis.ANCHOR_BANDS if b.key == analysis.TOP_BAND_KEY)
+    seg_band = next(b for b in analysis.ANCHOR_BANDS if b.key == analysis.SEG_TOP_BAND_KEY)
+
+    top_mask = analysis.select_band_mask(pop, top_band, thresholds[top_band.key])
+    seg_mask = analysis.select_band_mask(pop, seg_band, thresholds[seg_band.key])
+
+    assert not top_mask[sample_rows == 1].any()  # Segment 1 never clears pooled top decile
+    assert not top_mask[sample_rows == 2].any()
+    assert int(seg_mask[sample_rows == 0].sum()) == 1 and bool(seg_mask[9])
+    assert int(seg_mask[sample_rows == 1].sum()) == 1 and bool(seg_mask[19])
+    assert not seg_mask[sample_rows == 2].any()
+
+
+def test_delivery_mode_axis_and_single_mode_fallback() -> None:
+    """Delivery-mode parsing and fine vs. clinical class resolution match the 8-subgroup design."""
+    subgroups = pd.Series(
+        [
+            "healthy_no_bg_no_cs", "healthy_bg_no_cs", "acidosis_no_cs", "hie_no_cs",
+            "healthy_no_bg_cs", "healthy_bg_cs", "acidosis_cs", "hie_cs",
+        ]
+    )
+    assert [analysis.delivery_mode_of(s) for s in subgroups] == ["no_cs"] * 4 + ["cs"] * 4
+    df_multi = pd.DataFrame(
+        {
+            "subgroup": subgroups,
+            "clinical_class": ["healthy", "healthy", "acidosis", "hie"] * 2,
+        }
+    )
+    fine_series, axis, pairs = analysis.resolve_delivery_class_axis(df_multi)
+    assert axis == "fine_class"
+    assert ("healthy_bg", "healthy_no_bg") in pairs
+    assert list(fine_series.iloc[:4]) == ["healthy_no_bg", "healthy_bg", "acidosis", "hie"]
+
+    df_single = pd.DataFrame(
+        {
+            "subgroup": pd.Series(["healthy_cs", "hie_cs"]),
+            "clinical_class": ["healthy", "hie"],
+        }
+    )
+    _, axis_fb, _ = analysis.resolve_delivery_class_axis(df_single)
+    assert axis_fb == "clinical_class"
+
+
+def test_top_decile_and_delivery_mode_outputs_leave_high_band_families_untouched(tmp_path) -> None:
+    """Top-decile and delivery-mode tables populate without widening ``high`` Holm families."""
+    record, directory = _run(_context(), tmp_path)
+
+    assert record["plan"]["tested_features"] == len(analysis.READOUTS) + len(analysis.HISTOGRAM_READOUTS)
+    assert record["top_decile"]["primary_band"] == analysis.TOP_BAND_KEY
+    assert record["top_decile"]["companion_band"] == analysis.SEG_TOP_BAND_KEY
+    assert "class_axis_by_clock" in record["delivery_mode"]
+
+    sig = pd.read_csv(directory / analysis.SIGNIFICANCE_FILENAME)
+    hsig = pd.read_csv(directory / analysis.HISTOGRAM_SIGNIFICANCE_FILENAME)
+    assert set(sig["metric_column"]).issubset(set(analysis.READOUTS))
+    assert set(hsig["metric_column"]).issubset(set(analysis.HISTOGRAM_READOUTS))
+
+    top_sig = pd.read_csv(directory / analysis.TOP_DECILE_SIGNIFICANCE_FILENAME)
+    assert set(top_sig["metric_column"]).issubset(
+        {analysis.band_column(analysis.TOP_BAND_KEY, analysis.ANCHOR_FRAC_SUFFIX), *analysis.TOP_DECILE_HISTOGRAM_READOUTS}
+    )
+    dm_traj = pd.read_csv(directory / analysis.DELIVERY_MODE_TRAJECTORY_FILENAME)
+    dm_con = pd.read_csv(directory / analysis.DELIVERY_MODE_CONTRASTS_FILENAME)
+    assert not dm_traj.empty
+    assert not dm_con.empty
+    assert set(dm_traj["delivery_mode"]).issubset({"no_cs", "cs"})
+
+
 def test_every_table_and_figure_is_written(tmp_path) -> None:
-    """Twenty tables and twelve figures, each named in the record's ``files``."""
+    """All declared tables and figures exist on disk and are named in ``files``."""
     record, directory = _run(_context(), tmp_path)
 
     tables = {
@@ -344,16 +419,26 @@ def test_every_table_and_figure_is_written(tmp_path) -> None:
         analysis.HISTOGRAM_DISTANCE_FILENAME, analysis.HISTOGRAM_SIGNIFICANCE_FILENAME,
         analysis.HISTOGRAM_PAIRWISE_FILENAME, analysis.HISTOGRAM_DRIFT_FILENAME,
         analysis.HISTOGRAM_DRIFT_SUMMARY_FILENAME, analysis.COHORT_HISTOGRAM_FILENAME,
+        analysis.TOP_DECILE_SIGNIFICANCE_FILENAME, analysis.TOP_DECILE_PAIRWISE_FILENAME,
+        analysis.TOP_DECILE_DRIFT_FILENAME, analysis.TOP_DECILE_DRIFT_SUMMARY_FILENAME,
+        analysis.TOP_DECILE_COHORT_HISTOGRAM_FILENAME,
+        analysis.DELIVERY_MODE_TRAJECTORY_FILENAME, analysis.DELIVERY_MODE_CONTRASTS_FILENAME,
     }
     figures = {
         f"{analysis.SELECTION_FIGURE}.pdf",
         f"{analysis.USEFULNESS_FIGURE}.pdf",
         f"{analysis.SUBGROUP_HISTOGRAM_FIGURE}.pdf",
+        f"{analysis.TOP_DECILE_SUBGROUP_HISTOGRAM_FIGURE}.pdf",
         *(f"{clock.figure}.pdf" for clock in analysis.CLOCKS),
         *(f"{clock.windows_figure}.pdf" for clock in analysis.CLOCKS),
         *(f"{clock.histogram_figure}.pdf" for clock in analysis.CLOCKS),
         *(f"{clock.features_figure}.pdf" for clock in analysis.CLOCKS),
         *(f"{clock.drift_figure}.pdf" for clock in analysis.CLOCKS),
+        *(f"{clock.top_decile_figure}.pdf" for clock in analysis.CLOCKS),
+        *(f"{clock.top_decile_histogram_figure}.pdf" for clock in analysis.CLOCKS),
+        *(f"{clock.top_decile_windows_figure}.pdf" for clock in analysis.CLOCKS),
+        *(f"{clock.top_decile_drift_figure}.pdf" for clock in analysis.CLOCKS),
+        *(f"{clock.delivery_mode_figure}.pdf" for clock in analysis.CLOCKS),
     }
     assert set(record["files"]) == tables | figures
     for name in tables | figures:

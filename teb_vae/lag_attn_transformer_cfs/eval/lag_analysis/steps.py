@@ -20,16 +20,16 @@ GATE_OPEN = 0.5                           # the gate is a sigmoid; "open" = at o
 AGES = np.arange(-60.0, 181.0, 4.0)       # 61 bins of 4 s centred on -60 .. 180 s after an event
 PLANT_STEPS = (2, 6, 10, 14, 18, 22)      # planted delays: 8, 24, 40, 56, 72, 88 s
 SLOW_DELAY_S = 100.0                      # "slow" UA scattering channels: filter delay of 100 s or more
-LAG_STEPS = ("heads", "clamp", "clock")   # steps that need the lag attention
+LAG_STEPS = ("heads", "clamp", "clock", "lag_traj")   # steps that need the lag attention
 DONOR_STEPS = ("gain", "heads", "clock", "events", "groups", "irf")
-SPLIT_BY = {"groups": ("@bin",), "irf": ("@half",)}   # steps whose GUID means are also kept per time bin / per half
+SPLIT_BY = {"groups": ("@bin",), "irf": ("@half",), "lag_traj": ("@bin30",)}   # steps whose GUID means are also kept per time bin / per half
 
 
 class Acc:
     """Per-segment accumulators of one step."""
 
     def __init__(self, n, by=()):
-        self.n, self.s, self.c, self.binned, self.by = n, {}, {}, set(), ("",) + tuple(by)
+        self.n, self.s, self.c, self.binned, self.no_split, self.by = n, {}, {}, set(), set(), ("",) + tuple(by)
 
     def _add(self, name, pos, s, c):
         s = s.detach().double().cpu().numpy() if torch.is_tensor(s) else np.asarray(s, float)
@@ -40,13 +40,17 @@ class Acc:
         if c is not None:
             self.c[name][pos] += c.detach().double().cpu().numpy() if torch.is_tensor(c) else c
 
-    def mean(self, name, pos, x, m):
+    def mean(self, name, pos, x, m, split=True):
         """x (B, A, ...) averaged over the anchors of m (B, A); non-finite values are left out."""
+        if not split:
+            self.no_split.add(name)
         ok = m.reshape(m.shape + (1,) * (x.dim() - 2)) & torch.isfinite(x)
         self._add(name, pos, torch.where(ok, x, torch.zeros_like(x)).sum(1), ok.sum(1))
 
-    def seg(self, name, pos, x):
+    def seg(self, name, pos, x, split=True):
         """One value per segment, x (B, ...); NaN = none."""
+        if not split:
+            self.no_split.add(name)
         x = torch.as_tensor(x)
         ok = torch.isfinite(x)
         self._add(name, pos, torch.where(ok, x, torch.zeros_like(x)), ok)
@@ -57,9 +61,10 @@ class Acc:
         if by_bin:
             self.binned.add(name)
 
-    def finish(self, gidx, G, tbin, half):
+    def finish(self, gidx, G, tbin, half, tbin30=None):
         """Per-GUID arrays, float32. Where the step asks for it (`by`), mean keys also get `<key>@bin`
-        (G, 4 time-to-delivery bins, ...) or `<key>@half` (G, 2: odd / even segments of the recording)."""
+        (G, 4 time-to-delivery bins, ...), `<key>@bin30` (G, 8 half-hour bins, ...) or `<key>@half`
+        (G, 2: odd / even segments of the recording)."""
         out = {}
         for k, s in self.s.items():
             if self.c[k] is None:
@@ -72,9 +77,15 @@ class Acc:
                 continue
             with np.errstate(invalid="ignore", divide="ignore"):
                 seg = np.where(self.c[k] > 0, s / np.where(self.c[k] > 0, self.c[k], 1), np.nan)
-            for tag, code, n in (("", gidx, G), ("@bin", np.where(tbin >= 0, gidx * 4 + tbin, -1), G * 4),
-                                 ("@half", gidx * 2 + half, G * 2)):
-                if tag not in self.by:
+            tags = [
+                ("", gidx, G),
+                ("@bin", np.where(tbin >= 0, gidx * 4 + tbin, -1), G * 4),
+                ("@half", gidx * 2 + half, G * 2),
+            ]
+            if tbin30 is not None:
+                tags.append(("@bin30", np.where(tbin30 >= 0, gidx * core.N_TTD30 + tbin30, -1), G * core.N_TTD30))
+            for tag, code, n in tags:
+                if tag not in self.by or (tag and k in self.no_split):
                     continue
                 ok = np.isfinite(seg) & (code >= 0).reshape((-1,) + (1,) * (seg.ndim - 1))
                 gs, gc = np.zeros((n,) + seg.shape[1:]), np.zeros((n,) + seg.shape[1:])
@@ -460,5 +471,96 @@ def step_raw(ctx, acc):
     acc.sum("r_ev", ctx.pos, ev, by_bin=True)
 
 
+# ----------------------------------------------------------------------------- 10. lag_traj (last-decile KLD & 0.5h trajectories)
+def step_lag_traj(ctx, acc):
+    """Per-anchor KL-by-lag distributions and top-decile KLD lag trajectories at 0.5 h resolution."""
+    p, own = ctx.pos, ctx.ua("own")
+    ak, _, _ = _own(ctx)
+    c0 = ctx.clean(own["km"], own["rm"])
+    Pm = ctx.matched
+    kl_h = Pm["kl"]                                      # (B, A, M)
+    kl_tot = kl_h.sum(-1)                                # (B, A)
+    alpha = Pm["alpha"]                                  # (B, A, M, L)
+    L = alpha.shape[-1]
+    kl_lag = (kl_h[..., None] * alpha).sum(-2)           # (B, A, L): \tilde{K}_{t,l}
+    attn_avg = alpha.mean(-2)                            # (B, A, L)
+    lags = torch.arange(L, device=alpha.device, dtype=alpha.dtype)
+    pos_kl = ak & torch.isfinite(kl_tot) & (kl_tot > 0)
+    kl_lag_norm = kl_lag / kl_tot.clamp(min=1e-12)[..., None]
+    elag_kl = (kl_lag_norm * lags).sum(-1).masked_fill(~pos_kl, torch.nan)
+    elag_attn = (attn_avg * lags).sum(-1).masked_fill(~ak, torch.nan)
+    elag_h = _elag(alpha, ak)
+    argmax_kl = kl_lag.argmax(-1).to(alpha.dtype).masked_fill(~pos_kl, torch.nan)
+
+    kl_edges = ctx.run["kl_edges"]
+    kl_q90 = float(kl_edges[9])
+    top_mask = pos_kl & (kl_tot >= kl_q90)
+    rest_mask = ak & ~top_mask
+    seg_top_mask = torch.zeros_like(pos_kl)
+    seg_top_thr = torch.full((ctx.B,), torch.nan, device=kl_tot.device, dtype=kl_tot.dtype)
+    for i in range(ctx.B):
+        v = kl_tot[i][pos_kl[i]]
+        if v.numel():
+            thr = float(torch.quantile(v.double(), 0.9).item())
+            seg_top_mask[i] = pos_kl[i] & (kl_tot[i] >= thr)
+            seg_top_thr[i] = thr
+
+    acc.mean("kl_all", p, kl_tot, ak)
+    acc.mean("kl_top", p, kl_tot, top_mask)
+    acc.mean("kl_rest", p, kl_tot, rest_mask)
+    acc.mean("kl_seg_top", p, kl_tot, seg_top_mask)
+    acc.mean("top_frac", p, top_mask.to(kl_tot.dtype), ak)
+    acc.seg("seg_top_thr", p, seg_top_thr)
+
+    acc.mean("elag_kl_all", p, elag_kl, pos_kl)
+    acc.mean("elag_kl_top", p, elag_kl, top_mask)
+    acc.mean("elag_kl_rest", p, elag_kl, rest_mask & pos_kl)
+    acc.mean("elag_kl_seg_top", p, elag_kl, seg_top_mask)
+
+    acc.mean("elag_attn_all", p, elag_attn, ak)
+    acc.mean("elag_attn_top", p, elag_attn, top_mask)
+    acc.mean("elag_attn_rest", p, elag_attn, rest_mask)
+    acc.mean("elag_attn_seg_top", p, elag_attn, seg_top_mask)
+
+    acc.mean("argmax_kl_top", p, argmax_kl, top_mask)
+    acc.mean("argmax_kl_rest", p, argmax_kl, rest_mask & pos_kl)
+
+    acc.mean("elag_h_all", p, elag_h, c0)
+    acc.mean("elag_h_top", p, elag_h, top_mask)
+    acc.mean("elag_h_seg_top", p, elag_h, seg_top_mask)
+
+    acc.mean("prof_kl_all", p, kl_lag, ak)
+    acc.mean("prof_kl_top", p, kl_lag, top_mask)
+    acc.mean("prof_kl_rest", p, kl_lag, rest_mask & pos_kl)
+    acc.mean("prof_kl_seg_top", p, kl_lag, seg_top_mask)
+
+    acc.mean("prof_attn_all", p, attn_avg, ak)
+    acc.mean("prof_attn_top", p, attn_avg, top_mask)
+    acc.mean("prof_attn_rest", p, attn_avg, rest_mask)
+    acc.mean("prof_attn_seg_top", p, attn_avg, seg_top_mask)
+
+    acc.mean("prof_h_all", p, alpha, c0, split=False)
+    acc.mean("prof_h_top", p, alpha, top_mask, split=False)
+
+    edges_t = torch.as_tensor(kl_edges[1:-1], device=kl_tot.device, dtype=kl_tot.dtype)
+    dec_idx = torch.searchsorted(edges_t, kl_tot.contiguous(), right=True).clamp(0, 9)
+    s_kl_dec = torch.zeros((ctx.B, 10, L), device=kl_tot.device, dtype=torch.float64)
+    s_at_dec = torch.zeros((ctx.B, 10, L), device=kl_tot.device, dtype=torch.float64)
+    c_dec = torch.zeros((ctx.B, 10, L), device=kl_tot.device, dtype=torch.float64)
+    kl_lag_f = torch.where(torch.isfinite(kl_lag), kl_lag.double(), 0.0)
+    attn_f = torch.where(torch.isfinite(attn_avg), attn_avg.double(), 0.0)
+    valid_dec = pos_kl
+    for d_bin in range(10):
+        dm = valid_dec & (dec_idx == d_bin)
+        if dm.any():
+            dm_w = dm[..., None].double()
+            s_kl_dec[:, d_bin] = (kl_lag_f * dm_w).sum(1)
+            s_at_dec[:, d_bin] = (attn_f * dm_w).sum(1)
+            c_dec[:, d_bin] = dm_w.sum(1).expand(-1, L)
+    acc.no_split.update({"prof_kl_decile", "prof_attn_decile"})
+    acc._add("prof_kl_decile", p, s_kl_dec, c_dec)
+    acc._add("prof_attn_decile", p, s_at_dec, c_dec)
+
+
 STEPS = {"gain": step_gain, "shift": step_shift, "heads": step_heads, "clamp": step_clamp, "clock": step_clock,
-         "events": step_events, "groups": step_groups, "irf": step_irf, "raw": step_raw}
+         "events": step_events, "groups": step_groups, "irf": step_irf, "raw": step_raw, "lag_traj": step_lag_traj}

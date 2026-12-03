@@ -82,17 +82,28 @@
     ],
     "lag_high_kl": [
       "lag_high_kl_second_stage.pdf",
+      "lag_high_kl_second_stage_delivery_mode.pdf",
       "lag_high_kl_second_stage_histogram.pdf",
       "lag_high_kl_second_stage_histogram_drift.pdf",
       "lag_high_kl_second_stage_histogram_features.pdf",
+      "lag_high_kl_second_stage_top_decile.pdf",
+      "lag_high_kl_second_stage_top_decile_drift.pdf",
+      "lag_high_kl_second_stage_top_decile_histogram.pdf",
+      "lag_high_kl_second_stage_top_decile_windows.pdf",
       "lag_high_kl_second_stage_windows.pdf",
       "lag_high_kl_selection.pdf",
       "lag_high_kl_subgroup_histogram.pdf",
       "lag_high_kl_time_to_delivery.pdf",
+      "lag_high_kl_time_to_delivery_delivery_mode.pdf",
       "lag_high_kl_time_to_delivery_histogram.pdf",
       "lag_high_kl_time_to_delivery_histogram_drift.pdf",
       "lag_high_kl_time_to_delivery_histogram_features.pdf",
+      "lag_high_kl_time_to_delivery_top_decile.pdf",
+      "lag_high_kl_time_to_delivery_top_decile_drift.pdf",
+      "lag_high_kl_time_to_delivery_top_decile_histogram.pdf",
+      "lag_high_kl_time_to_delivery_top_decile_windows.pdf",
       "lag_high_kl_time_to_delivery_windows.pdf",
+      "lag_high_kl_top_decile_subgroup_histogram.pdf",
       "lag_high_kl_usefulness.pdf"
     ],
     "lag_kl": [
@@ -108,6 +119,14 @@
     "occlusion": [
       "occlusion_clock_delta.pdf",
       "occlusion_horizon_delta.pdf"
+    ],
+    "readout_ml": [
+      "readout_ml_cluster_profiles.pdf",
+      "readout_ml_family_ablation.pdf",
+      "readout_ml_feature_importance.pdf",
+      "readout_ml_roc_pr.pdf",
+      "readout_ml_ttd_trajectory.pdf",
+      "readout_ml_unsupervised.pdf"
     ],
     "recording_traces": [
       "recording_traces_summary.pdf"

@@ -165,6 +165,18 @@ COHORT_HISTOGRAM_FILENAME = "lag_high_kl_subgroup_histogram.csv"
 SUBGROUP_HISTOGRAM_FIGURE = "lag_high_kl_subgroup_histogram"
 SELECTION_FIGURE = "lag_high_kl_selection"
 USEFULNESS_FIGURE = "lag_high_kl_usefulness"
+#: Dedicated last-decile (pooled ``top`` >= 90th percentile KLD + per-segment ``seg_top`` companion)
+#: significance, drift, and subgroup histogram outputs, emitted beside the ``high``-band ones
+#: without altering the ``high``-band Holm families.
+TOP_DECILE_SIGNIFICANCE_FILENAME = "lag_high_kl_top_decile_significance.csv"
+TOP_DECILE_PAIRWISE_FILENAME = "lag_high_kl_top_decile_pairwise.csv"
+TOP_DECILE_DRIFT_FILENAME = "lag_high_kl_top_decile_drift.csv"
+TOP_DECILE_DRIFT_SUMMARY_FILENAME = "lag_high_kl_top_decile_drift_summary.csv"
+TOP_DECILE_COHORT_HISTOGRAM_FILENAME = "lag_high_kl_top_decile_subgroup_histogram.csv"
+TOP_DECILE_SUBGROUP_HISTOGRAM_FIGURE = "lag_high_kl_top_decile_subgroup_histogram"
+#: Delivery-mode stratified (``no_cs`` vs ``cs``) class trajectories and within-mode class contrasts.
+DELIVERY_MODE_TRAJECTORY_FILENAME = "lag_high_kl_delivery_mode_trajectory.csv"
+DELIVERY_MODE_CONTRASTS_FILENAME = "lag_high_kl_delivery_mode_contrasts.csv"
 
 #: The interventional analysis's per-recording table, read off disk when it exists. Named here
 #: rather than imported: an analysis may not import another, and the dependency is on a FILE
@@ -236,11 +248,12 @@ class AnchorBand:
     tested: bool
     meaning: str
     on: str = "kl"
+    scope: str = "pooled"
 
 
-#: The three bands. ``high`` is the hypothesis; ``rest`` is its complement, so the two recompose to
+#: The bands. ``high`` is the hypothesis; ``rest`` is its complement, so the two recompose to
 #: every anchor and the contrast is against everything unselected; ``top`` is the same question
-#: asked of the sharpest tenth.
+#: asked of the sharpest pooled tenth, and ``seg_top`` is its per-segment top-10% companion.
 ANCHOR_BANDS: Tuple[AnchorBand, ...] = (
     AnchorBand(
         "high", 0.7, 1.0, tested=True,
@@ -262,12 +275,24 @@ ANCHOR_BANDS: Tuple[AnchorBand, ...] = (
         ),
         on="gain",
     ),
+    AnchorBand(
+        "seg_top", 0.9, 1.0, tested=False,
+        meaning=(
+            "companion per-segment selection: anchors whose KL lies in the upper 10% of each "
+            "segment's own K_t distribution (isolates per-segment KLD peaks regardless of overall KLD level)"
+        ),
+        on="kl",
+        scope="per_segment",
+    ),
 )
 
-#: The band the usefulness readouts are stated against, and the one it is contrasted with.
+#: The band the usefulness readouts are stated against, the one it is contrasted with, and the
+#: last-decile band keys.
 HIGH_BAND_KEY = "high"
 REST_BAND_KEY = "rest"
 GAIN_BAND_KEY = "gain"
+TOP_BAND_KEY = "top"
+SEG_TOP_BAND_KEY = "seg_top"
 
 #: The two per-anchor maps a band's profile is read from, and why both: the attribution is $K_t$
 #: times the attention and inherits the prior-variance inflation the attention is immune to, so a
@@ -354,11 +379,12 @@ READOUTS: Tuple[str, ...] = tuple(
 )
 
 #: The bands whose selection is read as a **distribution** rather than as a handful of scalars.
-#: The two the request names -- the upper $30\%$ and the upper $10\%$ of the pooled per-anchor KL --
-#: and not ``rest`` or ``gain``: the first is the complement rather than a selection and the second
-#: is cut on a different quantity, so neither answers "where do the coupling-carrying timesteps
-#: look". Both keep every column they already have on every other table of this analysis.
-HISTOGRAM_BANDS: Tuple[str, ...] = ("high", "top")
+#: The upper $30\%$ (``high``), the pooled last decile (``top``), and its per-segment companion
+#: (``seg_top``) -- not ``rest`` or ``gain``: the first is the complement rather than a selection
+#: and the second is cut on a different quantity.
+HISTOGRAM_BANDS: Tuple[str, ...] = ("high", "top", "seg_top")
+#: The shipped ``lag_high_kl_<clock>_histogram.pdf`` top overlay stays compact on the original pair.
+_SHIPPED_HISTOGRAM_OVERLAY_BANDS: Tuple[str, ...] = ("high", "top")
 
 #: The shape statistics reported of a **normalised** histogram, which is every one of
 #: :data:`~teb_vae.lag_attn_cfs.eval.lag_shape.STATISTIC_KEYS` except the two that carry the
@@ -406,6 +432,16 @@ HISTOGRAM_TESTED_SOURCE = "kl"
 #: The tested histogram readouts, as feature columns. Each is one Holm family per clock.
 HISTOGRAM_READOUTS: Tuple[str, ...] = tuple(
     histogram_feature_column(statistic) for statistic in HISTOGRAM_TESTED_STATISTICS
+)
+
+#: Last-decile (``top``) readouts: tested across classes per window in their own tables, and
+#: within-recording drift on the three shape features.
+TOP_DECILE_TESTED_STATISTICS: Tuple[str, ...] = ("centroid", "median", "iqr", "entropy")
+TOP_DECILE_HISTOGRAM_READOUTS: Tuple[str, ...] = tuple(
+    histogram_feature_column(statistic) for statistic in TOP_DECILE_TESTED_STATISTICS
+)
+TOP_DECILE_DRIFT_READOUTS: Tuple[str, ...] = tuple(
+    histogram_feature_column(statistic) for statistic in ("median", "iqr", "entropy")
 )
 
 #: Fewest windows a recording must be scored in for a within-recording drift to be fitted. Two
@@ -599,6 +635,11 @@ class Clock:
     features_figure: str
     drift_figure: str
     eligible_only: bool
+    top_decile_figure: str
+    top_decile_histogram_figure: str
+    top_decile_windows_figure: str
+    top_decile_drift_figure: str
+    delivery_mode_figure: str
 
 
 #: The two clocks, in the order their pages are written.
@@ -616,6 +657,11 @@ CLOCKS: Tuple[Clock, ...] = (
         features_figure="lag_high_kl_time_to_delivery_histogram_features",
         drift_figure="lag_high_kl_time_to_delivery_histogram_drift",
         eligible_only=False,
+        top_decile_figure="lag_high_kl_time_to_delivery_top_decile",
+        top_decile_histogram_figure="lag_high_kl_time_to_delivery_top_decile_histogram",
+        top_decile_windows_figure="lag_high_kl_time_to_delivery_top_decile_windows",
+        top_decile_drift_figure="lag_high_kl_time_to_delivery_top_decile_drift",
+        delivery_mode_figure="lag_high_kl_time_to_delivery_delivery_mode",
     ),
     Clock(
         name="second_stage",
@@ -630,6 +676,11 @@ CLOCKS: Tuple[Clock, ...] = (
         features_figure="lag_high_kl_second_stage_histogram_features",
         drift_figure="lag_high_kl_second_stage_histogram_drift",
         eligible_only=True,
+        top_decile_figure="lag_high_kl_second_stage_top_decile",
+        top_decile_histogram_figure="lag_high_kl_second_stage_top_decile_histogram",
+        top_decile_windows_figure="lag_high_kl_second_stage_top_decile_windows",
+        top_decile_drift_figure="lag_high_kl_second_stage_top_decile_drift",
+        delivery_mode_figure="lag_high_kl_second_stage_delivery_mode",
     ),
 )
 
@@ -739,25 +790,65 @@ def band_values(population: AnchorPopulation, band: AnchorBand) -> np.ndarray:
 def band_thresholds(
     population: AnchorPopulation, bands: Sequence[AnchorBand] = ANCHOR_BANDS
 ) -> Dict[str, Dict[str, Any]]:
-    """Turn each band's quantile pair into a pair of thresholds, in nats, on the pooled sample.
+    """Turn each band's quantile pair into thresholds, in nats.
+
+    For ``scope="pooled"``, computes one run-level threshold over all finite anchors.
+    For ``scope="per_segment"``, computes the quantile independently inside each segment that
+    carries at least one positive value, recording the median per-segment cutoff as ``lo_nats``
+    alongside its quartiles and positive segment count.
 
     Args:
         population: The anchor population; each band is cut on the quantity :attr:`AnchorBand.on`
-            names, pooled over every anchor that carries a finite value of it.
+            names.
         bands: The bands.
 
     Returns:
-        Band key to ``{on, q_lo, q_hi, lo_nats, hi_nats, n_pooled}``. NaN thresholds on an
-        empty sample -- a table with no forecast-gain column leaves the ``gain`` band empty.
+        Band key to threshold metadata dict. NaN thresholds on an empty sample.
     """
     thresholds: Dict[str, Dict[str, Any]] = {}
     for band in bands:
         values = band_values(population, band)
-        finite = values[np.isfinite(values)]
+        finite_mask = np.isfinite(values)
+        finite = values[finite_mask]
+        if band.scope == "per_segment":
+            if finite.size:
+                samples = population.sample_rows[finite_mask]
+                order = np.argsort(samples, kind="stable")
+                sorted_samples = samples[order]
+                sorted_vals = finite[order]
+                _, starts = np.unique(sorted_samples, return_index=True)
+                splits = np.split(sorted_vals, starts[1:])
+                seg_los = [
+                    float(np.quantile(seg_vals, band.q_lo))
+                    for seg_vals in splits
+                    if seg_vals.size > 0 and float(seg_vals.max()) > 0.0
+                ]
+                lo = float(np.median(seg_los)) if seg_los else float("nan")
+                q25 = float(np.percentile(seg_los, 25)) if seg_los else float("nan")
+                q75 = float(np.percentile(seg_los, 75)) if seg_los else float("nan")
+                hi = float(finite.max())
+                n_pos = int(len(seg_los))
+            else:
+                lo = hi = q25 = q75 = float("nan")
+                n_pos = 0
+            thresholds[band.key] = {
+                "on": band.on,
+                "scope": "per_segment",
+                "q_lo": float(band.q_lo),
+                "q_hi": float(band.q_hi),
+                "lo_nats": lo,
+                "hi_nats": hi,
+                "q25_seg_lo_nats": q25,
+                "q75_seg_lo_nats": q75,
+                "n_segments_positive": n_pos,
+                "n_pooled": int(finite.size),
+            }
+            continue
         lo = float(np.quantile(finite, band.q_lo)) if finite.size else float("nan")
         hi = float(np.quantile(finite, band.q_hi)) if finite.size else float("nan")
         thresholds[band.key] = {
             "on": band.on,
+            "scope": "pooled",
             "q_lo": float(band.q_lo),
             "q_hi": float(band.q_hi),
             "lo_nats": lo,
@@ -775,6 +866,44 @@ def band_mask(values: np.ndarray, band: AnchorBand, threshold: Dict[str, Any]) -
     finite = np.isfinite(values)
     upper = values <= hi if band.q_hi >= 1.0 else values < hi
     return finite & (values >= lo) & upper
+
+
+def select_band_mask(
+    population: AnchorPopulation, band: AnchorBand, threshold: Dict[str, Any]
+) -> np.ndarray:
+    """Select anchors in ``band``, dispatching pooled vs per-segment quantile rules."""
+    values = band_values(population, band)
+    if band.scope != "per_segment":
+        return band_mask(values, band, threshold)
+    out = np.zeros(values.shape, dtype=bool)
+    finite = np.isfinite(values)
+    if not finite.any():
+        return out
+    idx = np.nonzero(finite)[0]
+    samples = population.sample_rows[idx]
+    vals = values[idx]
+    order = np.argsort(samples, kind="stable")
+    idx_s = idx[order]
+    samples_s = samples[order]
+    vals_s = vals[order]
+    _, starts = np.unique(samples_s, return_index=True)
+    ends = np.r_[starts[1:], len(samples_s)]
+    for start, end in zip(starts, ends):
+        seg_vals = vals_s[start:end]
+        if seg_vals.size == 0:
+            continue
+        seg_max = float(seg_vals.max())
+        if seg_max <= 0.0:
+            continue
+        lo = float(np.quantile(seg_vals, band.q_lo))
+        hi = float(np.quantile(seg_vals, band.q_hi)) if band.q_hi < 1.0 else seg_max
+        sel = (seg_vals >= lo) & (seg_vals > 0.0)
+        if band.q_hi >= 1.0:
+            sel &= seg_vals <= hi
+        else:
+            sel &= seg_vals < hi
+        out[idx_s[start:end][sel]] = True
+    return out
 
 
 # =================================================================================================
@@ -934,7 +1063,7 @@ def add_feature_columns(
 
     masks: Dict[str, np.ndarray] = {}
     for band in ANCHOR_BANDS:
-        selected = band_mask(band_values(population, band), band, thresholds[band.key])
+        selected = select_band_mask(population, band, thresholds[band.key])
         masks[band.key] = selected
         counts = np.bincount(
             population.sample_rows[selected], minlength=n_samples
@@ -2745,6 +2874,8 @@ def _key_legend(ax: Any, *, classes: bool, solid: str = "", dashed: str = "") ->
 _READOUT_TITLES: Dict[str, str] = {
     feature_column(HIGH_BAND_KEY, "kl", "centroid"): "High-band KL centroid",
     band_column(HIGH_BAND_KEY, ANCHOR_FRAC_SUFFIX): "High-anchor share",
+    band_column(TOP_BAND_KEY, ANCHOR_FRAC_SUFFIX): "Top-decile anchor share",
+    histogram_feature_column("centroid"): "Centroid lag",
     histogram_feature_column("median"): "Median lag",
     histogram_feature_column("iqr"): "IQR",
     histogram_feature_column("entropy"): "Entropy",
@@ -2823,9 +2954,9 @@ def build_selection_figure(
                 label=group,
             )
         for band in ANCHOR_BANDS:
-            # Only the bands cut on the KL belong on a KL histogram.
+            # Only the pooled bands cut on the KL belong on a pooled KL histogram.
             lo = thresholds[band.key]["lo_nats"]
-            if band.on == "kl" and np.isfinite(lo) and lo > 0.0 and band.q_lo > 0.0:
+            if band.on == "kl" and band.scope == "pooled" and np.isfinite(lo) and lo > 0.0 and band.q_lo > 0.0:
                 ax.axvline(
                     np.log10(lo), color=figures.COLOR_GRAY, linestyle="--",
                     linewidth=figures.LINE_THIN,
@@ -3146,23 +3277,20 @@ def _draw_trajectory_panel(
     return len(groups)
 
 
-def build_clock_figure(
+def _build_band_clock_figure(
     clock: Clock,
     windows: Sequence[int],
     centres: Sequence[float],
     fields: Sequence[Tuple[str, np.ndarray, np.ndarray, np.ndarray, int]],
     rows: Sequence[Dict[str, Any]],
     seconds: np.ndarray,
+    *,
+    colorbar_label: str,
+    empty_title: str,
+    trajectory_specs: Sequence[Tuple[str, Optional[str], str, str, str, str]],
 ) -> Any:
-    """One clock's page: the high band's lag share by window per class, then four trajectories.
-
-    The heatmaps share one colour scale across the classes, for the reason ``lag_clocks`` gives:
-    three panels each scaled to their own extremes paint one colour for three different shares.
-    The trajectories are the high-anchor share, the high band's KL centroid with the rest band's
-    dashed beside it, and the hot-lag share of the attribution.
-    """
-    n_trajectories = 4
-    figure, axes = figures.new_figure(max(len(fields), 1) + n_trajectories, height_per_row=3.0)
+    """Shared clock-page builder: per-class lag share heatmaps above four trajectory panels."""
+    figure, axes = figures.new_figure(max(len(fields), 1) + len(trajectory_specs), height_per_row=3.0)
     limit = max(
         (float(np.nanmax(share)) for _, _, share, _, _ in fields if np.isfinite(share).any()),
         default=0.0,
@@ -3181,7 +3309,7 @@ def build_clock_figure(
             title=f"{group} (n = {int(n_recordings)})",
             ylabel=figures.COEFFICIENT_LAG_AXIS_LABEL, symmetric=False,
             vlimits=(0.0, limit) if limit > 0.0 else None,
-            colorbar_label="share of high-band KL", extent=extent, interpolation="none",
+            colorbar_label=colorbar_label, extent=extent, interpolation="none",
         )
         if clock.inverted:
             ax.invert_xaxis()
@@ -3189,32 +3317,152 @@ def build_clock_figure(
             ax.axvline(0.0, color=figures.COLOR_LIGHT_GRAY, linestyle=":", linewidth=figures.LINE_REGULAR)
         ax.set_xlabel(clock.axis_label)
     if not fields:
-        _empty_panel(axes[0, 0], "High-band lag share")
+        _empty_panel(axes[0, 0], empty_title)
 
     base = max(len(fields), 1)
-    high_frac = band_column("high", ANCHOR_FRAC_SUFFIX)
-    high_centroid = feature_column("high", "kl", "centroid")
-    rest_centroid = feature_column("rest", "kl", "centroid")
-    _draw_trajectory_panel(
-        axes[base, 0], clock, rows, high_frac, companion=band_column("top", ANCHOR_FRAC_SUFFIX),
-        ylabel="share of the segment's anchors", title="High-anchor share",
-        solid_label="high band", companion_label="top band",
+    for offset, (column, companion, ylabel, title, solid_lbl, comp_lbl) in enumerate(trajectory_specs):
+        _draw_trajectory_panel(
+            axes[base + offset, 0], clock, rows, column, companion=companion,
+            ylabel=ylabel, title=title, solid_label=solid_lbl, companion_label=comp_lbl,
+            legend_classes=offset == 0,
+        )
+    figures.caveat_note(figure)
+    return figure
+
+
+def build_clock_figure(
+    clock: Clock,
+    windows: Sequence[int],
+    centres: Sequence[float],
+    fields: Sequence[Tuple[str, np.ndarray, np.ndarray, np.ndarray, int]],
+    rows: Sequence[Dict[str, Any]],
+    seconds: np.ndarray,
+) -> Any:
+    """One clock's page: the high band's lag share by window per class, then four trajectories.
+
+    The heatmaps share one colour scale across the classes, for the reason ``lag_clocks`` gives:
+    three panels each scaled to their own extremes paint one colour for three different shares.
+    The trajectories are the high-anchor share, the high band's KL centroid with the rest band's
+    dashed beside it, and the hot-lag share of the attribution.
+    """
+    specs = (
+        (
+            band_column("high", ANCHOR_FRAC_SUFFIX),
+            band_column("top", ANCHOR_FRAC_SUFFIX),
+            "share of the segment's anchors",
+            "High-anchor share",
+            "high band",
+            "top band",
+        ),
+        (
+            feature_column("high", "kl", "centroid"),
+            feature_column("rest", "kl", "centroid"),
+            figures.COEFFICIENT_LAG_AXIS_LABEL,
+            "High-band KL centroid",
+            "high band",
+            "rest band",
+        ),
+        (
+            HOT_SHARE_COLUMNS["kl"],
+            HOT_SHARE_COLUMNS["attn"],
+            "attribution share on hot lags",
+            "Hot-lag share",
+            "KL",
+            "attention",
+        ),
+        (
+            band_column(HIGH_BAND_KEY, PRED_GAP_SUFFIX),
+            band_column(REST_BAND_KEY, PRED_GAP_SUFFIX),
+            "forecast gain (nats per anchor)",
+            "High-band gain",
+            "high band",
+            "rest band",
+        ),
     )
-    _draw_trajectory_panel(
-        axes[base + 1, 0], clock, rows, high_centroid, companion=rest_centroid,
-        ylabel=figures.COEFFICIENT_LAG_AXIS_LABEL, title="High-band KL centroid",
-        solid_label="high band", companion_label="rest band", legend_classes=False,
+    return _build_band_clock_figure(
+        clock, windows, centres, fields, rows, seconds,
+        colorbar_label="share of high-band KL",
+        empty_title="High-band lag share",
+        trajectory_specs=specs,
     )
-    _draw_trajectory_panel(
-        axes[base + 2, 0], clock, rows, HOT_SHARE_COLUMNS["kl"], companion=HOT_SHARE_COLUMNS["attn"],
-        ylabel="attribution share on hot lags", title="Hot-lag share",
-        solid_label="KL", companion_label="attention", legend_classes=False,
+
+
+def build_top_decile_clock_figure(
+    clock: Clock,
+    windows: Sequence[int],
+    centres: Sequence[float],
+    fields: Sequence[Tuple[str, np.ndarray, np.ndarray, np.ndarray, int]],
+    rows: Sequence[Dict[str, Any]],
+    seconds: np.ndarray,
+) -> Any:
+    """One clock's last-decile page: ``top`` band lag share by window per class and four trajectories."""
+    specs = (
+        (
+            band_column(TOP_BAND_KEY, ANCHOR_FRAC_SUFFIX),
+            band_column(HIGH_BAND_KEY, ANCHOR_FRAC_SUFFIX),
+            "share of the segment's anchors",
+            "Top-decile anchor share (pooled >=90th pct)",
+            "top band",
+            "high band",
+        ),
+        (
+            feature_column(TOP_BAND_KEY, "kl", "centroid"),
+            feature_column(SEG_TOP_BAND_KEY, "kl", "centroid"),
+            figures.COEFFICIENT_LAG_AXIS_LABEL,
+            "Top-decile KL lag centroid",
+            "pooled top 10%",
+            "per-segment top 10%",
+        ),
+        (
+            feature_column(TOP_BAND_KEY, "attn", "centroid"),
+            feature_column(SEG_TOP_BAND_KEY, "attn", "centroid"),
+            figures.COEFFICIENT_LAG_AXIS_LABEL,
+            "Top-decile attention lag centroid",
+            "pooled top 10%",
+            "per-segment top 10%",
+        ),
+        (
+            band_column(TOP_BAND_KEY, PRED_GAP_SUFFIX),
+            band_column(REST_BAND_KEY, PRED_GAP_SUFFIX),
+            "forecast gain (nats per anchor)",
+            "Top-decile forecast gain",
+            "top band",
+            "rest band",
+        ),
     )
-    high_gain = band_column(HIGH_BAND_KEY, PRED_GAP_SUFFIX)
-    _draw_trajectory_panel(
-        axes[base + 3, 0], clock, rows, high_gain, companion=band_column(REST_BAND_KEY, PRED_GAP_SUFFIX),
-        ylabel="forecast gain (nats per anchor)", title="High-band gain",
-        solid_label="high band", companion_label="rest band", legend_classes=False,
+    return _build_band_clock_figure(
+        clock, windows, centres, fields, rows, seconds,
+        colorbar_label="share of top-decile KL",
+        empty_title="Top-decile lag share",
+        trajectory_specs=specs,
+    )
+
+
+def _build_windowed_readouts_figure(
+    clock: Clock,
+    column_frame_pairs: Sequence[Tuple[str, pd.DataFrame]],
+    records: Sequence[Dict[str, Any]],
+    *,
+    ylabel: str,
+) -> Any:
+    """Shared wrapper around ``figures.windowed_comparison_figure`` with group ordering and caveat."""
+    present_set = set()
+    for _, frame in column_frame_pairs:
+        if len(frame) and "group" in frame.columns:
+            present_set.update(str(v) for v in frame["group"])
+    readouts = []
+    for (column, frame), record in zip(column_frame_pairs, records):
+        samples, _ = window_samples(clock, frame, column)
+        order = [int(row["time_bin"]) for row in record.get("per_window") or []]
+        readouts.append((_readout_title(column), [samples.get(key, {}) for key in order], record))
+    figure = figures.windowed_comparison_figure(
+        readouts,
+        groups=cohort.ordered_groups(sorted(present_set), labels.CLASS_COLUMN),
+        bin_width=TRAJECTORY_BIN_HOURS,
+        min_body_size=shared_stats.MIN_GROUP_SIZE,
+        xlabel=clock.axis_label,
+        ylabel=ylabel,
+        delivery_orientation=clock.inverted,
     )
     figures.caveat_note(figure)
     return figure
@@ -3224,28 +3472,31 @@ def build_windows_figure(
     clock: Clock, class_frame: pd.DataFrame, records: Sequence[Dict[str, Any]]
 ) -> Any:
     """Draw what the two tested trajectories are made of: the cells, their $p$ and the effects."""
-    present = (
-        sorted(set(class_frame["group"].astype(str)))
-        if len(class_frame) and "group" in class_frame.columns else []
-    )
-    readouts = []
-    for column, record in zip(READOUTS, records):
-        samples, _ = window_samples(clock, class_frame, column)
-        order = [int(row["time_bin"]) for row in record.get("per_window") or []]
-        readouts.append(
-            (_readout_title(column), [samples.get(key, {}) for key in order], record)
-        )
-    figure = figures.windowed_comparison_figure(
-        readouts,
-        groups=cohort.ordered_groups(present, labels.CLASS_COLUMN),
-        bin_width=TRAJECTORY_BIN_HOURS,
-        min_body_size=shared_stats.MIN_GROUP_SIZE,
-        xlabel=clock.axis_label,
+    return _build_windowed_readouts_figure(
+        clock,
+        [(column, class_frame) for column in READOUTS],
+        records,
         ylabel="seconds, or share of anchors",
-        delivery_orientation=clock.inverted,
     )
-    figures.caveat_note(figure)
-    return figure
+
+
+def build_top_decile_windows_figure(
+    clock: Clock,
+    class_frame: pd.DataFrame,
+    top_features: pd.DataFrame,
+    records: Sequence[Dict[str, Any]],
+) -> Any:
+    """Per-window class comparison for top-decile anchor share and lag-histogram shape features."""
+    pairs = [
+        (band_column(TOP_BAND_KEY, ANCHOR_FRAC_SUFFIX), class_frame),
+        *((column, top_features) for column in TOP_DECILE_HISTOGRAM_READOUTS),
+    ]
+    return _build_windowed_readouts_figure(
+        clock,
+        pairs,
+        records,
+        ylabel="seconds, share, or nats",
+    )
 
 
 #: Line styles a series is distinguished by on the two distance panels. Cycled in
@@ -3866,92 +4117,53 @@ def _draw_distance_panel(
     return drawn
 
 
-def build_histogram_figure(
+_BAND_DISPLAY_NAMES: Dict[str, str] = {
+    "high": "High",
+    "top": "Top",
+    "seg_top": "Per-segment top",
+}
+
+
+def _build_band_histogram_figure(
     clock: Clock,
     cells: Dict[Tuple[str, str], HistogramCells],
     distances: pd.DataFrame,
     seconds: np.ndarray,
+    *,
+    overlay_bands: Sequence[str],
+    main_band: str,
+    distance_source: str,
 ) -> Any:
-    r"""One clock's lag-distribution page: the selection read as a distribution rather than a scalar.
-
-    Four blocks, and each answers one half of the question the page exists for.
-
-    1. Per band, the classes overlaid, pooled over the whole clock axis -- **do the classes attend
-       to different lags at all**, before any time conditioning.
-    2. The high band's cells as **density violins on the clock**, one body per (window, class)
-       dodged by class, the body being the cell's own lag distribution with its quartile lags,
-       median and centroid marked inside -- **does the distribution move, and do the classes sit
-       at different lags in the same window**, read side by side.
-    3. The same cells as a **ridgeline**, one ridge per window with the classes overlaid and labour
-       running down the page -- the *shape* of each cell at full width, so a second mode or a
-       heavy tail that a violin at dodge width cannot show is visible, and a shape change along the
-       clock is a change down the page.
-    4. The distances against the clock as a $2 \times 2$ block, :data:`DISTANCE_METRICS` down and
-       :data:`DISTANCE_COMPARISONS` across -- **did it move** (Wasserstein, in seconds) and **does
-       it still overlap** (Jensen-Shannon), each asked of both the within-class drift and the
-       between-class separation. Both metrics of one comparison stand in a column because neither
-       answers the other's question: a distribution that broadened in place is near zero under the
-       first and plainly non-zero under the second.
-
-    Both profile sources are drawn side by side in every row, and that is the point rather than
-    symmetry: the attention counts every selected timestep once while the attribution weights each
-    by how far it moved the belief, so a shift visible in one column and absent from the other is a
-    finding about which readout is being read.
-
-    The ridgeline row is sized by the number of windows on the clock rather than at the standard
-    row height, which is why the page is laid out through a gridspec rather than
-    :func:`~teb_vae.lag_attn_cfs.eval.figures_seam.new_figure`: a full delivery clock is two
-    dozen windows, and two dozen ridges in three inches is a texture with no readable shape.
-
-    Args:
-        clock: The clock.
-        cells: ``(band, source)`` to that combination's pooled cells.
-        distances: This clock's distance table, every band and source.
-        seconds: The compensated lag axis.
-
-    Returns:
-        The figure, for :func:`~teb_vae.lag_attn_cfs.eval.figures_seam.render_figure`.
-    """
+    """Shared builder for clock-resolved lag distribution pages."""
     import matplotlib.pyplot as plt
 
     n_windows = max((len(block.windows) for block in cells.values()), default=0)
-    # Three rows per band -- the overlay, the difference from the pooled reference, the
-    # cumulative curves -- then the violins, the per-class ridges, and the distance block.
     heights = (
-        [2.6, 2.2, 2.2] * len(HISTOGRAM_BANDS)
+        [2.6, 2.2, 2.2] * len(overlay_bands)
         + [4.5]
-        # The ridge row's header: a switched-off axes carrying the row's title, see _draw_ridgeline.
         + [0.05]
         + [max(3.5, 0.32 * n_windows + 1.8)]
         + [3.0] * len(DISTANCE_METRICS)
     )
-    # The grid carries one column per class per source, so the ridge row can give each class its
-    # own column while every other row spans a source's columns; a nested grid would do the same
-    # and ``tight_layout`` cannot place one.
     n_classes = max((len(block.groups) for block in cells.values()), default=1) or 1
-    # No explicit spacing on the grid: a gridspec with its own ``hspace`` is one ``tight_layout``
-    # refuses to place, and every figure in this package is laid out by ``render_figure``.
     figure = plt.figure(figsize=(13.0, float(sum(heights))))
     grid = figure.add_gridspec(len(heights), 2 * n_classes, height_ratios=heights)
 
     def span(row: int, column: int) -> Any:
-        """The gridspec cell one source's panel occupies on ``row``."""
         return grid[row, column * n_classes:(column + 1) * n_classes]
 
-    # Every block's axes are created row by row, across both sources, before anything is drawn:
-    # the panel letters follow creation order, so this is what makes them read across the page.
-    for index, band_key in enumerate(HISTOGRAM_BANDS):
+    for index, band_key in enumerate(overlay_bands):
         top = 3 * index
         created = [
             [figure.add_subplot(span(top + offset, column)) for column in range(len(PROFILE_SOURCES))]
             for offset in range(3)
         ]
+        band_label = _BAND_DISPLAY_NAMES.get(band_key, band_key.capitalize())
         for column, (source_key, _, _) in enumerate(PROFILE_SOURCES):
             block = cells.get((band_key, source_key))
             axes = [created[offset][column] for offset in range(3)]
-            # The band and the source are named once, on the top row of their column.
             titles = (
-                f"{band_key.capitalize()} band, {_source_title(source_key)}",
+                f"{band_label} band, {_source_title(source_key)}",
                 "Class minus pooled",
                 "Cumulative distribution",
             )
@@ -3959,8 +4171,6 @@ def build_histogram_figure(
                 for ax, title in zip(axes, titles):
                     _empty_panel(ax, title)
                 continue
-            # One legend for the page: the classes and the pooled reference are the same in every
-            # panel, so it sits on the first.
             first = index == 0 and column == 0
             _draw_distribution_overlay(
                 axes[0], block.pooled, block.pooled_counts, block.groups, seconds,
@@ -3975,10 +4185,9 @@ def build_histogram_figure(
                 title=titles[2], legend=False,
             )
 
-    base = 3 * len(HISTOGRAM_BANDS)
-    # The violin row across both sources first, then the ridge row, for the same lettering reason.
+    base = 3 * len(overlay_bands)
     for column, (source_key, _, _) in enumerate(PROFILE_SOURCES):
-        block = cells.get((HIGH_BAND_KEY, source_key))
+        block = cells.get((main_band, source_key))
         violin_title = "Lag distribution by window"
         if block is None:
             _empty_panel(figure.add_subplot(span(base, column)), violin_title)
@@ -3988,7 +4197,7 @@ def build_histogram_figure(
             legend=column == 0,
         )
     for column, (source_key, _, _) in enumerate(PROFILE_SOURCES):
-        block = cells.get((HIGH_BAND_KEY, source_key))
+        block = cells.get((main_band, source_key))
         ridge_title = "Distribution ridges"
         if block is None:
             _empty_panel(figure.add_subplot(span(base + 2, column)), ridge_title)
@@ -4001,12 +4210,11 @@ def build_histogram_figure(
 
     last = base + 3
     drawn_distances = (
-        distances[(distances["band"] == HIGH_BAND_KEY) & (distances["source"] == "attn")]
+        distances[(distances["band"] == main_band) & (distances["source"] == distance_source)]
         if len(distances) else distances
     )
     for row, (metric, ylabel) in enumerate(DISTANCE_METRICS):
         for column, (comparison, phrase) in enumerate(DISTANCE_COMPARISONS):
-            # A column is one comparison under both metrics: it is titled on its first row only.
             _draw_distance_panel(
                 figure.add_subplot(span(last + row, column)), clock, drawn_distances,
                 comparison=comparison, column=metric, ylabel=ylabel,
@@ -4014,6 +4222,36 @@ def build_histogram_figure(
             )
     figures.caveat_note(figure)
     return figure
+
+
+def build_histogram_figure(
+    clock: Clock,
+    cells: Dict[Tuple[str, str], HistogramCells],
+    distances: pd.DataFrame,
+    seconds: np.ndarray,
+) -> Any:
+    r"""One clock's lag-distribution page: the selection read as a distribution rather than a scalar."""
+    return _build_band_histogram_figure(
+        clock, cells, distances, seconds,
+        overlay_bands=_SHIPPED_HISTOGRAM_OVERLAY_BANDS,
+        main_band=HIGH_BAND_KEY,
+        distance_source="attn",
+    )
+
+
+def build_top_decile_histogram_figure(
+    clock: Clock,
+    cells: Dict[Tuple[str, str], HistogramCells],
+    distances: pd.DataFrame,
+    seconds: np.ndarray,
+) -> Any:
+    r"""One clock's last-decile lag-distribution page for pooled ``top`` and companion ``seg_top``."""
+    return _build_band_histogram_figure(
+        clock, cells, distances, seconds,
+        overlay_bands=(TOP_BAND_KEY, SEG_TOP_BAND_KEY),
+        main_band=TOP_BAND_KEY,
+        distance_source="kl",
+    )
 
 
 def build_subgroup_histogram_figure(
@@ -4097,6 +4335,7 @@ def build_subgroup_histogram_figure(
 
 #: The name and unit each tested histogram feature is drawn under, by statistic.
 _FEATURE_UNITS: Dict[str, Tuple[str, str]] = {
+    "centroid": ("centroid lag", "s"),
     "median": ("median lag", "s"),
     "iqr": ("IQR of lag", "s"),
     "entropy": ("entropy", "nats"),
@@ -4122,43 +4361,13 @@ def _feature_label(column: str, per: str = "") -> str:
 def build_histogram_features_figure(
     clock: Clock, features: pd.DataFrame, records: Sequence[Dict[str, Any]]
 ) -> Any:
-    """The tested page for the histogram's shape features: the cells, their $p$ and the effects.
-
-    Built by the same shared page builder as :func:`build_windows_figure`, so a violin, a
-    significance bar and a Cliff's-delta cell here are the same marks as on every other tested
-    page of the run -- the features are new readouts, not a new kind of figure.
-
-    Args:
-        clock: The clock.
-        features: :func:`clock_features`' frame for the tested band and source.
-        records: One :func:`analyse_windows` record per column of :data:`HISTOGRAM_READOUTS`, in
-            that order.
-
-    Returns:
-        The figure, for :func:`~teb_vae.lag_attn_cfs.eval.figures_seam.render_figure`.
-    """
-    present = (
-        sorted(set(features["group"].astype(str)))
-        if len(features) and "group" in features.columns else []
-    )
-    readouts = []
-    for column, record in zip(HISTOGRAM_READOUTS, records):
-        samples, _ = window_samples(clock, features, column)
-        order = [int(row["time_bin"]) for row in record.get("per_window") or []]
-        readouts.append(
-            (_readout_title(column), [samples.get(key, {}) for key in order], record)
-        )
-    figure = figures.windowed_comparison_figure(
-        readouts,
-        groups=cohort.ordered_groups(present, labels.CLASS_COLUMN),
-        bin_width=TRAJECTORY_BIN_HOURS,
-        min_body_size=shared_stats.MIN_GROUP_SIZE,
-        xlabel=clock.axis_label,
+    """The tested page for the histogram's shape features: the cells, their $p$ and the effects."""
+    return _build_windowed_readouts_figure(
+        clock,
+        [(column, features) for column in HISTOGRAM_READOUTS],
+        records,
         ylabel="seconds, or nats (entropy)",
-        delivery_orientation=clock.inverted,
     )
-    figures.caveat_note(figure)
-    return figure
 
 
 def _draw_recording_trajectories(
@@ -4265,25 +4474,12 @@ def build_histogram_drift_figure(
     features: pd.DataFrame,
     drifts: Dict[str, pd.DataFrame],
     record: Dict[str, Any],
+    *,
+    readouts: Sequence[str] = HISTOGRAM_READOUTS,
 ) -> Any:
-    """The within-recording drift page: each recording's trajectory, and the slopes by class.
-
-    One row per tested feature. Left, every recording's own trajectory along the clock with the
-    class median over it; right, the per-recording slopes as one violin per class with zero
-    marked, the class-against-zero and across-class tests in the title, and any surviving pair's
-    Cliff's delta. The right panel is the test of what the left panel shows.
-
-    Args:
-        clock: The clock.
-        features: :func:`clock_features`' frame for the tested band and source.
-        drifts: Feature column to :func:`recording_drift`'s frame.
-        record: :func:`analyse_drift`'s record for this clock.
-
-    Returns:
-        The figure, for :func:`~teb_vae.lag_attn_cfs.eval.figures_seam.render_figure`.
-    """
-    figure, axes = figures.new_figure(len(HISTOGRAM_READOUTS), 2, height_per_row=3.4, width=13.0)
-    for row, column in enumerate(HISTOGRAM_READOUTS):
+    """The within-recording drift page: each recording's trajectory, and the slopes by class."""
+    figure, axes = figures.new_figure(len(readouts), 2, height_per_row=3.4, width=13.0)
+    for row, column in enumerate(readouts):
         _draw_recording_trajectories(
             axes[row, 0], clock, features, column, title=_readout_title(column), legend=row == 0,
         )
@@ -4296,19 +4492,521 @@ def build_histogram_drift_figure(
 
 
 # =================================================================================================
+# Delivery-mode stratified (no_cs vs cs) trajectories and within-mode contrasts
+# =================================================================================================
+_DELIVERY_MODE_HIST_MAP: Dict[str, str] = {
+    "hist_median_s": "top_hist_median_s",
+    "hist_iqr_s": "top_hist_iqr_s",
+    "hist_entropy_nats": "top_hist_entropy_nats",
+}
+DELIVERY_MODE_METRICS: Tuple[str, ...] = (
+    feature_column(TOP_BAND_KEY, "kl", "centroid"),
+    feature_column(SEG_TOP_BAND_KEY, "kl", "centroid"),
+    feature_column(TOP_BAND_KEY, "attn", "centroid"),
+    band_column(TOP_BAND_KEY, ANCHOR_FRAC_SUFFIX),
+    feature_column(HIGH_BAND_KEY, "kl", "centroid"),
+    *_DELIVERY_MODE_HIST_MAP.values(),
+)
+DELIVERY_MODE_TRAJECTORY_COLUMNS: Tuple[str, ...] = (
+    "clock", "delivery_mode", "class_axis", "metric", "group", "time_bin", "bin_center_h",
+    "n_recordings", "mean", "q25", "median", "q75",
+)
+DELIVERY_MODE_CONTRAST_COLUMNS: Tuple[str, ...] = (
+    "clock", "delivery_mode", "class_axis", "window_scope", "metric", "left", "right",
+    "time_bin", "bin_center_h", "n_left", "n_right", "mean_diff", "median_diff",
+    "ci95_lo", "ci95_hi", "p_value", "cliffs_delta",
+)
+_FINE_CLASS_ORDER: Tuple[str, ...] = ("hie", "acidosis", "healthy_bg", "healthy_no_bg")
+
+
+def delivery_mode_of(subgroup: Any) -> Optional[str]:
+    """Return ``'no_cs'`` or ``'cs'`` parsed from a subgroup label, or ``None``."""
+    if subgroup is None or (isinstance(subgroup, float) and np.isnan(subgroup)):
+        return None
+    text = str(subgroup).strip()
+    if text.endswith("_no_cs"):
+        return "no_cs"
+    if text.endswith("_cs"):
+        return "cs"
+    return None
+
+
+def _fine_class_from_subgroup(subgroup: Any, fallback: Any) -> Any:
+    """Resolve four-way clinical class when ``healthy_bg`` and ``healthy_no_bg`` both appear."""
+    if subgroup is not None and not (isinstance(subgroup, float) and np.isnan(subgroup)):
+        text = str(subgroup).strip()
+        for prefix in _FINE_CLASS_ORDER:
+            if text.startswith(f"{prefix}_"):
+                return prefix
+    return fallback
+
+
+def resolve_delivery_class_axis(
+    frame: pd.DataFrame,
+) -> Tuple[pd.Series, str, Tuple[Tuple[str, str], ...]]:
+    """Choose fine 4-class axis (when bg/no_bg healthy subgroups exist) else 3-class axis."""
+    if labels.SUBGROUP_COLUMN in frame.columns:
+        subs = {str(v).strip() for v in frame[labels.SUBGROUP_COLUMN].dropna()}
+        has_bg = any(s.startswith("healthy_bg_") for s in subs)
+        has_no_bg = any(s.startswith("healthy_no_bg_") for s in subs)
+        if has_bg and has_no_bg:
+            fallback = (
+                frame[labels.CLASS_COLUMN]
+                if labels.CLASS_COLUMN in frame.columns
+                else pd.Series([None] * len(frame), index=frame.index, dtype=object)
+            )
+            fine = pd.Series(
+                [
+                    _fine_class_from_subgroup(sub, fb)
+                    for sub, fb in zip(frame[labels.SUBGROUP_COLUMN], fallback)
+                ],
+                index=frame.index,
+                dtype=object,
+            )
+            return (
+                fine,
+                "fine_class",
+                (
+                    ("hie", "healthy_bg"),
+                    ("acidosis", "healthy_bg"),
+                    ("hie", "acidosis"),
+                    ("healthy_bg", "healthy_no_bg"),
+                ),
+            )
+    cls = (
+        frame[labels.CLASS_COLUMN].astype(object)
+        if labels.CLASS_COLUMN in frame.columns
+        else pd.Series([None] * len(frame), index=frame.index, dtype=object)
+    )
+    return cls, labels.CLASS_COLUMN, (("hie", "healthy"), ("acidosis", "healthy"), ("hie", "acidosis"))
+
+
+def _delivery_class_order_and_colors(
+    groups: Sequence[str], class_axis: str
+) -> Tuple[List[str], Dict[str, str]]:
+    """Consistent worst-first ordering and colour palette for 3-class or fine 4-class panels."""
+    unique = sorted({str(g) for g in groups if g is not None and str(g) != ""})
+    if class_axis != "fine_class":
+        ordered = cohort.ordered_groups(unique, labels.CLASS_COLUMN)
+        return ordered, figures.group_colors(ordered)
+    rank = {name: idx for idx, name in enumerate(_FINE_CLASS_ORDER)}
+    ordered = sorted(unique, key=lambda name: (rank.get(name, len(_FINE_CLASS_ORDER)), name))
+    palette = {
+        "hie": figures.CLINICAL_CLASS_COLORS["hie"],
+        "acidosis": figures.CLINICAL_CLASS_COLORS["acidosis"],
+        "healthy_bg": figures.CLINICAL_CLASS_COLORS["healthy"],
+        "healthy_no_bg": figures.COLOR_GRAY,
+    }
+    fallback = figures.group_colors([g for g in ordered if g not in palette])
+    return ordered, {**fallback, **palette}
+
+
+def _bootstrap_mean_diff(
+    vals_left: np.ndarray, vals_right: np.ndarray, *, resamples: int, rng: np.random.Generator
+) -> Tuple[float, float, float, float, float, float, np.ndarray]:
+    """Compute mean/median diff, 95% recording-bootstrap CI, MWU p, Cliff's delta, and draws."""
+    n_l, n_r = vals_left.size, vals_right.size
+    mean_diff = float(vals_left.mean() - vals_right.mean())
+    median_diff = float(np.median(vals_left) - np.median(vals_right))
+    draws_l = rng.integers(0, n_l, size=(resamples, n_l))
+    draws_r = rng.integers(0, n_r, size=(resamples, n_r))
+    boot_diffs = vals_left[draws_l].mean(axis=1) - vals_right[draws_r].mean(axis=1)
+    ci_lo, ci_hi = float(np.percentile(boot_diffs, 2.5)), float(np.percentile(boot_diffs, 97.5))
+    from scipy import stats as scipy_stats
+
+    try:
+        u_stat, p_val = scipy_stats.mannwhitneyu(vals_left, vals_right, alternative="two-sided")
+        delta = float(shared_stats.cliffs_delta(float(u_stat), n_l, n_r))
+        p_val = float(p_val)
+    except ValueError:
+        p_val, delta = float("nan"), float("nan")
+    return mean_diff, median_diff, ci_lo, ci_hi, p_val, delta, boot_diffs
+
+
+def delivery_mode_tables(
+    clock: Clock,
+    binned: pd.DataFrame,
+    top_kl_features: pd.DataFrame,
+    *,
+    resamples: int,
+    seed: int,
+) -> Tuple[pd.DataFrame, pd.DataFrame, str]:
+    """Compute delivery-mode stratified class trajectories and within-mode class contrasts."""
+    empty_traj = pd.DataFrame(columns=list(DELIVERY_MODE_TRAJECTORY_COLUMNS))
+    empty_con = pd.DataFrame(columns=list(DELIVERY_MODE_CONTRAST_COLUMNS))
+    group_series, class_axis, contrast_pairs = resolve_delivery_class_axis(binned)
+    needed = {"guid", clock.bin_column, clock.center_column}
+    if binned.empty or not needed <= set(binned.columns) or labels.SUBGROUP_COLUMN not in binned.columns:
+        return empty_traj, empty_con, class_axis
+
+    work = binned.copy()
+    work["_delivery_mode"] = [delivery_mode_of(v) for v in work[labels.SUBGROUP_COLUMN]]
+    work["_group"] = group_series
+    work = work[work["_delivery_mode"].notna() & work["_group"].notna()].copy()
+    if work.empty:
+        return empty_traj, empty_con, class_axis
+
+    work["_delivery_mode"] = work["_delivery_mode"].astype(str)
+    work["_group"] = work["_group"].astype(str)
+    seg_cols = [c for c in DELIVERY_MODE_METRICS if c not in _DELIVERY_MODE_HIST_MAP.values() and c in work.columns]
+    per_rec = (
+        work.groupby(["_delivery_mode", "_group", clock.bin_column, clock.center_column, "guid"], sort=True)[seg_cols]
+        .mean()
+        .reset_index()
+        .rename(columns={clock.bin_column: "time_bin", clock.center_column: "bin_center_h"})
+    )
+    if (
+        len(top_kl_features)
+        and {"guid", clock.bin_column} <= set(top_kl_features.columns)
+    ):
+        hist_cols = [c for c in _DELIVERY_MODE_HIST_MAP if c in top_kl_features.columns]
+        if hist_cols:
+            right = (
+                top_kl_features[["guid", clock.bin_column, *hist_cols]]
+                .drop_duplicates(["guid", clock.bin_column])
+                .rename(columns={clock.bin_column: "time_bin", **_DELIVERY_MODE_HIST_MAP})
+            )
+            per_rec["guid"] = per_rec["guid"].astype(str)
+            right["guid"] = right["guid"].astype(str)
+            per_rec = per_rec.merge(right, on=["guid", "time_bin"], how="left")
+    for dst in DELIVERY_MODE_METRICS:
+        if dst not in per_rec.columns:
+            per_rec[dst] = float("nan")
+
+    traj_rows: List[Dict[str, Any]] = []
+    for mode in ("no_cs", "cs"):
+        mode_df = per_rec[per_rec["_delivery_mode"] == mode]
+        if mode_df.empty:
+            continue
+        for metric in DELIVERY_MODE_METRICS:
+            for (group, tbin, centre), cell in mode_df.groupby(
+                ["_group", "time_bin", "bin_center_h"], sort=True
+            ):
+                vals = np.asarray(cell[metric], dtype=np.float64)
+                vals = vals[np.isfinite(vals)]
+                if not vals.size:
+                    continue
+                traj_rows.append(
+                    {
+                        "clock": clock.name,
+                        "delivery_mode": mode,
+                        "class_axis": class_axis,
+                        "metric": metric,
+                        "group": str(group),
+                        "time_bin": int(tbin),
+                        "bin_center_h": float(centre),
+                        "n_recordings": int(vals.size),
+                        "mean": float(vals.mean()),
+                        "q25": float(np.percentile(vals, 25)),
+                        "median": float(np.percentile(vals, 50)),
+                        "q75": float(np.percentile(vals, 75)),
+                    }
+                )
+
+    minimum = int(shared_stats.MIN_GROUP_SIZE)
+    n_boot = max(int(resamples), 1)
+    rng = np.random.default_rng(int(seed))
+    contrast_rows: List[Dict[str, Any]] = []
+
+    def _emit_contrast(
+        scope: str,
+        metric: str,
+        left: str,
+        right: str,
+        tbin: float,
+        centre: float,
+        by_mode_vals: Dict[str, Tuple[np.ndarray, np.ndarray]],
+    ) -> None:
+        pooled_boots: List[np.ndarray] = []
+        pooled_means: List[float] = []
+        pooled_medians: List[float] = []
+        pooled_nl, pooled_nr = 0, 0
+        for mode in ("no_cs", "cs"):
+            if mode not in by_mode_vals:
+                continue
+            vl, vr = by_mode_vals[mode]
+            nl, nr = int(vl.size), int(vr.size)
+            if nl == 0 and nr == 0:
+                continue
+            if min(nl, nr) >= minimum:
+                md, med_d, lo, hi, pv, cd, b_draws = _bootstrap_mean_diff(
+                    vl, vr, resamples=n_boot, rng=rng
+                )
+                pooled_boots.append(b_draws)
+                pooled_means.append(md)
+                pooled_medians.append(med_d)
+                pooled_nl += nl
+                pooled_nr += nr
+            else:
+                md = med_d = lo = hi = pv = cd = float("nan")
+            contrast_rows.append(
+                {
+                    "clock": clock.name,
+                    "delivery_mode": mode,
+                    "class_axis": class_axis,
+                    "window_scope": scope,
+                    "metric": metric,
+                    "left": left,
+                    "right": right,
+                    "time_bin": tbin,
+                    "bin_center_h": centre,
+                    "n_left": nl,
+                    "n_right": nr,
+                    "mean_diff": md,
+                    "median_diff": med_d,
+                    "ci95_lo": lo,
+                    "ci95_hi": hi,
+                    "p_value": pv,
+                    "cliffs_delta": cd,
+                }
+            )
+        if pooled_boots:
+            p_draws = np.mean(np.stack(pooled_boots, axis=0), axis=0)
+            contrast_rows.append(
+                {
+                    "clock": clock.name,
+                    "delivery_mode": "pooled_within_mode",
+                    "class_axis": class_axis,
+                    "window_scope": scope,
+                    "metric": metric,
+                    "left": left,
+                    "right": right,
+                    "time_bin": tbin,
+                    "bin_center_h": centre,
+                    "n_left": pooled_nl,
+                    "n_right": pooled_nr,
+                    "mean_diff": float(np.mean(pooled_means)),
+                    "median_diff": float(np.mean(pooled_medians)),
+                    "ci95_lo": float(np.percentile(p_draws, 2.5)),
+                    "ci95_hi": float(np.percentile(p_draws, 97.5)),
+                    "p_value": float("nan"),
+                    "cliffs_delta": float("nan"),
+                }
+            )
+
+    windows = sorted(
+        {(int(tb), float(ch)) for tb, ch in zip(per_rec["time_bin"], per_rec["bin_center_h"])}
+    )
+    overall_by_mode = {
+        mode: per_rec[per_rec["_delivery_mode"] == mode].groupby(["_group", "guid"], sort=True)[
+            list(DELIVERY_MODE_METRICS)
+        ].mean().reset_index()
+        for mode in ("no_cs", "cs")
+    }
+    for metric in DELIVERY_MODE_METRICS:
+        for left, right in contrast_pairs:
+            # Overall per-recording contrast inside each mode + pooled within mode
+            overall_vals: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
+            for mode, odf in overall_by_mode.items():
+                if odf.empty:
+                    continue
+                vl = np.asarray(odf.loc[odf["_group"] == left, metric], dtype=np.float64)
+                vr = np.asarray(odf.loc[odf["_group"] == right, metric], dtype=np.float64)
+                vl, vr = vl[np.isfinite(vl)], vr[np.isfinite(vr)]
+                if vl.size or vr.size:
+                    overall_vals[mode] = (vl, vr)
+            _emit_contrast("overall", metric, left, right, float("nan"), float("nan"), overall_vals)
+            # Per-window contrasts
+            for tbin, centre in windows:
+                wdf = per_rec[per_rec["time_bin"] == tbin]
+                w_vals: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
+                for mode in ("no_cs", "cs"):
+                    mdf = wdf[wdf["_delivery_mode"] == mode]
+                    if mdf.empty:
+                        continue
+                    vl = np.asarray(mdf.loc[mdf["_group"] == left, metric], dtype=np.float64)
+                    vr = np.asarray(mdf.loc[mdf["_group"] == right, metric], dtype=np.float64)
+                    vl, vr = vl[np.isfinite(vl)], vr[np.isfinite(vr)]
+                    if vl.size or vr.size:
+                        w_vals[mode] = (vl, vr)
+                if w_vals:
+                    _emit_contrast("window", metric, left, right, float(tbin), float(centre), w_vals)
+
+    traj_df = (
+        pd.DataFrame(traj_rows, columns=list(DELIVERY_MODE_TRAJECTORY_COLUMNS))
+        if traj_rows else empty_traj
+    )
+    con_df = (
+        pd.DataFrame(contrast_rows, columns=list(DELIVERY_MODE_CONTRAST_COLUMNS))
+        if contrast_rows else empty_con
+    )
+    return traj_df, con_df, class_axis
+
+
+def build_delivery_mode_figure(
+    clock: Clock,
+    traj_df: pd.DataFrame,
+    contrasts_df: pd.DataFrame,
+    class_axis: str,
+) -> Any:
+    """Delivery-mode stratified class trajectories (``no_cs`` left, ``cs`` right) and contrasts."""
+    modes = (("no_cs", "Vaginal (no_cs)"), ("cs", "Caesarean (cs)"))
+    row_specs = (
+        (
+            feature_column(TOP_BAND_KEY, "kl", "centroid"),
+            feature_column(SEG_TOP_BAND_KEY, "kl", "centroid"),
+            "stored lag (s)",
+            "Top-decile KL lag centroid",
+            "pooled top 10%",
+            "per-segment top 10%",
+        ),
+        (
+            "top_hist_median_s",
+            None,
+            "stored lag (s)",
+            "Top-decile KL median lag",
+            "",
+            "",
+        ),
+        (
+            band_column(TOP_BAND_KEY, ANCHOR_FRAC_SUFFIX),
+            None,
+            "share of anchors",
+            "Top-decile anchor share",
+            "",
+            "",
+        ),
+    )
+    figure, axes = figures.new_figure(4, 2, height_per_row=2.7, width=12.5)
+    groups_all = traj_df["group"].astype(str).tolist() if len(traj_df) else []
+    ordered_groups, colours = _delivery_class_order_and_colors(groups_all, class_axis)
+
+    for r_idx, (metric, companion, ylabel, base_title, solid_lbl, comp_lbl) in enumerate(row_specs):
+        drawn_cols = []
+        legend_placed = False
+        for c_idx, (mode, mode_label) in enumerate(modes):
+            ax = axes[r_idx, c_idx]
+            title = f"{mode_label}: {base_title}" if r_idx == 0 else base_title
+            sub = (
+                traj_df[(traj_df["delivery_mode"] == mode) & (traj_df["metric"] == metric)]
+                if len(traj_df) else traj_df
+            )
+            sub_comp = (
+                traj_df[(traj_df["delivery_mode"] == mode) & (traj_df["metric"] == companion)]
+                if companion and len(traj_df) else pd.DataFrame()
+            )
+            if sub.empty:
+                _empty_panel(ax, title)
+                continue
+            has_any = False
+            for group in ordered_groups:
+                cell = sub[sub["group"].astype(str) == group].sort_values("bin_center_h")
+                if cell.empty:
+                    continue
+                has_any = True
+                x = cell["bin_center_h"].to_numpy(dtype=np.float64)
+                clr = colours.get(group, figures.COLOR_BLUE)
+                ax.fill_between(
+                    x, cell["q25"].to_numpy(dtype=np.float64), cell["q75"].to_numpy(dtype=np.float64),
+                    color=clr, alpha=0.14, linewidth=0,
+                )
+                ax.plot(
+                    x, cell["median"].to_numpy(dtype=np.float64), marker="o", markersize=3,
+                    color=clr, linewidth=figures.LINE_EMPHASIS, label=str(group),
+                )
+                if not sub_comp.empty:
+                    ocell = sub_comp[sub_comp["group"].astype(str) == group].sort_values("bin_center_h")
+                    if not ocell.empty:
+                        ax.plot(
+                            ocell["bin_center_h"].to_numpy(dtype=np.float64),
+                            ocell["median"].to_numpy(dtype=np.float64),
+                            linestyle="--", color=clr, linewidth=figures.LINE_THIN,
+                        )
+            if not has_any:
+                _empty_panel(ax, title)
+                continue
+            drawn_cols.append(ax)
+            ax.set_title(title)
+            ax.set_xlabel(clock.axis_label)
+            ax.set_ylabel(ylabel)
+            if clock.inverted:
+                ax.invert_xaxis()
+            else:
+                ax.axvline(0.0, color=figures.COLOR_GRAY, linestyle=":", linewidth=figures.LINE_REGULAR, zorder=0)
+            if r_idx == 0 and not legend_placed:
+                _key_legend(ax, classes=True, solid=solid_lbl, dashed=comp_lbl)
+                legend_placed = True
+            figures.style_axes(ax)
+        if len(drawn_cols) == 2:
+            lo = min(a.get_ylim()[0] for a in drawn_cols)
+            hi = max(a.get_ylim()[1] for a in drawn_cols)
+            for a in drawn_cols:
+                a.set_ylim(lo, hi)
+
+    # Row 3: Within-delivery-mode class contrasts for top_lag_centroid_kl_s
+    contrast_metric = feature_column(TOP_BAND_KEY, "kl", "centroid")
+    drawn_contrast_axes = []
+    contrast_legend_placed = False
+    for c_idx, (mode, mode_label) in enumerate(modes):
+        ax = axes[3, c_idx]
+        title = "Within-mode class contrasts (top KL centroid)"
+        sub = (
+            contrasts_df[
+                (contrasts_df["delivery_mode"] == mode)
+                & (contrasts_df["window_scope"] == "window")
+                & (contrasts_df["metric"] == contrast_metric)
+            ]
+            if len(contrasts_df) else contrasts_df
+        )
+        usable = sub[np.isfinite(sub["mean_diff"])] if len(sub) else sub
+        if usable.empty:
+            _empty_panel(ax, title)
+            continue
+        pairs = list(dict.fromkeys(zip(usable["left"], usable["right"])))
+        for p_idx, (left, right) in enumerate(pairs):
+            cell = usable[(usable["left"] == left) & (usable["right"] == right)].sort_values("bin_center_h")
+            x = cell["bin_center_h"].to_numpy(dtype=np.float64)
+            y = cell["mean_diff"].to_numpy(dtype=np.float64)
+            lo = cell["ci95_lo"].to_numpy(dtype=np.float64)
+            hi = cell["ci95_hi"].to_numpy(dtype=np.float64)
+            clr = _PAIR_COLORS[p_idx % len(_PAIR_COLORS)]
+            ls = _PAIR_STYLES[p_idx % len(_PAIR_STYLES)]
+            ax.fill_between(x, lo, hi, color=clr, alpha=0.14, linewidth=0)
+            ax.plot(x, y, marker="o", markersize=3, color=clr, linestyle=ls,
+                    linewidth=figures.LINE_EMPHASIS, label=f"{left} vs {right}")
+        ax.axhline(0.0, color=figures.COLOR_GRAY, linestyle="--", linewidth=figures.LINE_THIN)
+        ax.set_title(title)
+        ax.set_xlabel(clock.axis_label)
+        ax.set_ylabel("centroid diff (s)")
+        if clock.inverted:
+            ax.invert_xaxis()
+        else:
+            ax.axvline(0.0, color=figures.COLOR_GRAY, linestyle=":", linewidth=figures.LINE_REGULAR, zorder=0)
+        if not contrast_legend_placed:
+            ax.legend(fontsize=figures.FONT_LABEL, loc="best")
+            contrast_legend_placed = True
+        figures.style_axes(ax)
+        drawn_contrast_axes.append(ax)
+    if len(drawn_contrast_axes) == 2:
+        lo = min(a.get_ylim()[0] for a in drawn_contrast_axes)
+        hi = max(a.get_ylim()[1] for a in drawn_contrast_axes)
+        for a in drawn_contrast_axes:
+            a.set_ylim(lo, hi)
+
+    figures.caveat_note(figure)
+    return figure
+
+
+# =================================================================================================
 # The whole-recording table and the headline
 # =================================================================================================
-#: The whole-recording columns: the high and top shares, the high band's centroid and total, and
-#: the hot-lag share. ``cross_subgroup`` reads the first of them.
+#: The whole-recording columns: the high, top, and companion seg_top shares, their centroids and
+#: gains, and the hot-lag share. ``cross_subgroup`` reads the first of them.
 RECORDING_COLUMNS: Tuple[str, ...] = (
     band_column("high", ANCHOR_FRAC_SUFFIX),
     band_column("top", ANCHOR_FRAC_SUFFIX),
+    band_column("seg_top", ANCHOR_FRAC_SUFFIX),
     band_column("gain", ANCHOR_FRAC_SUFFIX),
     feature_column("high", "kl", "centroid"),
     feature_column("high", "kl", "total_nats"),
+    feature_column("top", "kl", "centroid"),
+    feature_column("top", "attn", "centroid"),
+    feature_column("seg_top", "kl", "centroid"),
+    feature_column("seg_top", "attn", "centroid"),
     feature_column("rest", "kl", "centroid"),
     feature_column("gain", "kl", "centroid"),
     band_column("high", PRED_GAP_SUFFIX),
+    band_column("top", PRED_GAP_SUFFIX),
     band_column("rest", PRED_GAP_SUFFIX),
     band_column("gain", PRED_GAP_SUFFIX),
     HOT_SHARE_COLUMNS["kl"],
@@ -4360,6 +5058,9 @@ def headline_block(
         "high_kl_threshold_nats": _finite_or_none(thresholds["high"]["lo_nats"]),
         "high_kl_centroid_kl_s": _mean(feature_column("high", "kl", "centroid")),
         "high_kl_total_nats": _mean(feature_column("high", "kl", "total_nats")),
+        "top_kl_threshold_nats": _finite_or_none(thresholds[TOP_BAND_KEY]["lo_nats"]),
+        "top_kl_centroid_kl_s": _mean(feature_column(TOP_BAND_KEY, "kl", "centroid")),
+        "seg_top_kl_centroid_kl_s": _mean(feature_column(SEG_TOP_BAND_KEY, "kl", "centroid")),
         "hot_lag_count": int(hot.get("n_lags") or 0),
         "hot_lag_share_kl": _mean(HOT_SHARE_COLUMNS["kl"]),
         # The usefulness three: the high band's forecast gain, its paired difference against the
@@ -4500,6 +5201,10 @@ def run_lag_high_kl_analysis(
     )
 
     # --- The clocks ------------------------------------------------------------------------------
+    resamples = int(
+        eval_config.get("bootstrap_resamples", shared_stats.DEFAULT_BOOTSTRAP_RESAMPLES)
+    )
+    seed = int(eval_config.get("seed", 0))
     clocks: List[Dict[str, Any]] = []
     significance: List[Dict[str, Any]] = []
     per_recording_tables: List[pd.DataFrame] = []
@@ -4512,6 +5217,12 @@ def run_lag_high_kl_analysis(
     histogram_significance: List[Dict[str, Any]] = []
     drift_records: List[Dict[str, Any]] = []
     drift_tables: List[pd.DataFrame] = []
+    top_decile_significance: List[Dict[str, Any]] = []
+    top_decile_drift_records: List[Dict[str, Any]] = []
+    top_decile_drift_tables: List[pd.DataFrame] = []
+    delivery_mode_trajectories: List[pd.DataFrame] = []
+    delivery_mode_contrasts: List[pd.DataFrame] = []
+    delivery_mode_axes: Dict[str, str] = {}
     written: List[str] = []
     for clock in CLOCKS:
         binned, record = clock_rows(clock, featured)
@@ -4543,10 +5254,15 @@ def run_lag_high_kl_analysis(
         for band in ANCHOR_BANDS:
             windows, centres, fields = window_profiles(clock, binned, profiles.get(f"{band.key}_kl"), n_lags)
             profile_tables.append(profile_frame(clock, band.key, windows, centres, fields, seconds))
-            if band.key == "high":
+            if band.key == HIGH_BAND_KEY:
                 written.append(str(figures.render_figure(
                     build_clock_figure(clock, windows, centres, fields, rows, seconds),
                     directory / clock.figure,
+                ).name))
+            elif band.key == TOP_BAND_KEY:
+                written.append(str(figures.render_figure(
+                    build_top_decile_clock_figure(clock, windows, centres, fields, rows, seconds),
+                    directory / clock.top_decile_figure,
                 ).name))
         written.append(str(figures.render_figure(
             build_windows_figure(clock, class_frame, records), directory / clock.windows_figure
@@ -4561,9 +5277,11 @@ def run_lag_high_kl_analysis(
         clock_distances: List[pd.DataFrame] = []
         # The per-recording features of the tested (band, source), kept for the two tested pages
         # below; empty with its schema when that combination produced nothing.
-        tested_features = clock_features(
+        empty_hist_feat = clock_features(
             clock, histogram_feature_frame(pd.DataFrame(), seconds)[0]
         )
+        tested_features = empty_hist_feat
+        top_features = empty_hist_feat
         for band_key in HISTOGRAM_BANDS:
             for source_key, _, _ in PROFILE_SOURCES:
                 densities = recording_densities(
@@ -4577,6 +5295,8 @@ def run_lag_high_kl_analysis(
                 features, census = histogram_feature_frame(densities, seconds)
                 if (band_key, source_key) == (HISTOGRAM_TESTED_BAND, HISTOGRAM_TESTED_SOURCE):
                     tested_features = clock_features(clock, features)
+                if (band_key, source_key) == (TOP_BAND_KEY, HISTOGRAM_TESTED_SOURCE):
+                    top_features = clock_features(clock, features)
                 histogram_features.extend(
                     histogram_feature_rows(clock, band_key, source_key, features)
                 )
@@ -4594,6 +5314,10 @@ def run_lag_high_kl_analysis(
         written.append(str(figures.render_figure(
             build_histogram_figure(clock, clock_cells, clock_distance, seconds),
             directory / clock.histogram_figure,
+        ).name))
+        written.append(str(figures.render_figure(
+            build_top_decile_histogram_figure(clock, clock_cells, clock_distance, seconds),
+            directory / clock.top_decile_histogram_figure,
         ).name))
 
         # --- The tested half of the histogram: the shape features across classes per window, --
@@ -4626,6 +5350,55 @@ def run_lag_high_kl_analysis(
             build_histogram_drift_figure(clock, tested_features, drifts, drift_record),
             directory / clock.drift_figure,
         ).name))
+
+        # --- Last-decile (``top``) tests & drift, and delivery-mode stratified trajectories ------
+        top_clock_records = [
+            {
+                **analyse_windows(clock, class_frame, band_column(TOP_BAND_KEY, ANCHOR_FRAC_SUFFIX)),
+                "band": TOP_BAND_KEY,
+                "source": "anchor",
+            },
+            *[
+                {
+                    **analyse_windows(clock, top_features, column),
+                    "band": TOP_BAND_KEY,
+                    "source": HISTOGRAM_TESTED_SOURCE,
+                }
+                for column in TOP_DECILE_HISTOGRAM_READOUTS
+            ],
+        ]
+        top_decile_significance.extend(top_clock_records)
+        written.append(str(figures.render_figure(
+            build_top_decile_windows_figure(clock, class_frame, top_features, top_clock_records),
+            directory / clock.top_decile_windows_figure,
+        ).name))
+        top_drifts = {
+            column: recording_drift(
+                clock, TOP_BAND_KEY, HISTOGRAM_TESTED_SOURCE, top_features, column
+            )
+            for column in TOP_DECILE_DRIFT_READOUTS
+        }
+        top_decile_drift_tables.extend(top_drifts.values())
+        top_drift_record = analyse_drift(clock, TOP_BAND_KEY, HISTOGRAM_TESTED_SOURCE, top_drifts)
+        top_decile_drift_records.append(top_drift_record)
+        written.append(str(figures.render_figure(
+            build_histogram_drift_figure(
+                clock, top_features, top_drifts, top_drift_record,
+                readouts=TOP_DECILE_DRIFT_READOUTS,
+            ),
+            directory / clock.top_decile_drift_figure,
+        ).name))
+
+        dm_traj, dm_con, dm_axis = delivery_mode_tables(
+            clock, binned, top_features, resamples=resamples, seed=seed
+        )
+        delivery_mode_trajectories.append(dm_traj)
+        delivery_mode_contrasts.append(dm_con)
+        delivery_mode_axes[clock.name] = dm_axis
+        written.append(str(figures.render_figure(
+            build_delivery_mode_figure(clock, dm_traj, dm_con, dm_axis),
+            directory / clock.delivery_mode_figure,
+        ).name))
         record.update(
             {
                 "n_significant_histogram_windows": {
@@ -4634,6 +5407,9 @@ def run_lag_high_kl_analysis(
                 "n_recordings_with_drift": {
                     column: int(table["guid"].nunique()) if len(table) else 0
                     for column, table in drifts.items()
+                },
+                "n_significant_top_decile_windows": {
+                    r["metric_column"]: r.get("n_significant_windows", 0) for r in top_clock_records
                 },
             }
         )
@@ -4652,9 +5428,11 @@ def run_lag_high_kl_analysis(
         clocks.append(record)
 
     # --- The whole-population cohort histogram: by class and by subgroup, no clock ----------------
-    # The eight-cohort question the clock pages cannot ask, on the high band and both sources.
+    # The eight-cohort question the clock pages cannot ask, on the high band and top decile.
     cohort_tables: List[pd.DataFrame] = []
     cohort_blocks: Dict[Tuple[str, str], CohortDensities] = {}
+    top_cohort_tables: List[pd.DataFrame] = []
+    top_cohort_blocks: Dict[Tuple[str, str], CohortDensities] = {}
     for source_key, _, _ in PROFILE_SOURCES:
         for axis in labels.GROUP_COLUMNS:
             block = cohort_densities(
@@ -4664,12 +5442,26 @@ def run_lag_high_kl_analysis(
             cohort_tables.append(
                 cohort_histogram_frame(HIGH_BAND_KEY, source_key, axis, block, seconds)
             )
+            top_block = cohort_densities(
+                featured, profiles.get(f"{TOP_BAND_KEY}_{source_key}"), n_lags, axis
+            )
+            top_cohort_blocks[(source_key, axis)] = top_block
+            top_cohort_tables.append(
+                cohort_histogram_frame(TOP_BAND_KEY, source_key, axis, top_block, seconds)
+            )
     _concat_tables(cohort_tables, COHORT_HISTOGRAM_COLUMNS).to_csv(
         directory / COHORT_HISTOGRAM_FILENAME, index=False
     )
     written.append(str(figures.render_figure(
         build_subgroup_histogram_figure(cohort_blocks, seconds),
         directory / SUBGROUP_HISTOGRAM_FIGURE,
+    ).name))
+    _concat_tables(top_cohort_tables, COHORT_HISTOGRAM_COLUMNS).to_csv(
+        directory / TOP_DECILE_COHORT_HISTOGRAM_FILENAME, index=False
+    )
+    written.append(str(figures.render_figure(
+        build_subgroup_histogram_figure(top_cohort_blocks, seconds),
+        directory / TOP_DECILE_SUBGROUP_HISTOGRAM_FIGURE,
     ).name))
 
     # --- The run-level pages and the tables ------------------------------------------------------
@@ -4763,6 +5555,24 @@ def run_lag_high_kl_analysis(
     )
     significance_frame(significance).to_csv(directory / SIGNIFICANCE_FILENAME, index=False)
     pairwise_frame(significance).to_csv(directory / PAIRWISE_FILENAME, index=False)
+    _tagged_frame(significance_frame, top_decile_significance).to_csv(
+        directory / TOP_DECILE_SIGNIFICANCE_FILENAME, index=False
+    )
+    _tagged_frame(pairwise_frame, top_decile_significance).to_csv(
+        directory / TOP_DECILE_PAIRWISE_FILENAME, index=False
+    )
+    _concat_tables(top_decile_drift_tables, HISTOGRAM_DRIFT_COLUMNS).to_csv(
+        directory / TOP_DECILE_DRIFT_FILENAME, index=False
+    )
+    drift_summary_frame(top_decile_drift_records).to_csv(
+        directory / TOP_DECILE_DRIFT_SUMMARY_FILENAME, index=False
+    )
+    _concat_tables(delivery_mode_trajectories, DELIVERY_MODE_TRAJECTORY_COLUMNS).to_csv(
+        directory / DELIVERY_MODE_TRAJECTORY_FILENAME, index=False
+    )
+    _concat_tables(delivery_mode_contrasts, DELIVERY_MODE_CONTRAST_COLUMNS).to_csv(
+        directory / DELIVERY_MODE_CONTRASTS_FILENAME, index=False
+    )
     argmax_table.to_csv(directory / ARGMAX_FILENAME, index=False)
     enrichment.to_csv(directory / CONTRACTION_FILENAME, index=False)
 
@@ -4773,7 +5583,11 @@ def run_lag_high_kl_analysis(
         GAIN_BY_ARGMAX_FILENAME, OCCLUSION_CONSISTENCY_FILENAME, HISTOGRAM_FILENAME,
         HISTOGRAM_FEATURES_FILENAME, HISTOGRAM_DISTANCE_FILENAME,
         HISTOGRAM_SIGNIFICANCE_FILENAME, HISTOGRAM_PAIRWISE_FILENAME, HISTOGRAM_DRIFT_FILENAME,
-        HISTOGRAM_DRIFT_SUMMARY_FILENAME, COHORT_HISTOGRAM_FILENAME, *written,
+        HISTOGRAM_DRIFT_SUMMARY_FILENAME, COHORT_HISTOGRAM_FILENAME,
+        TOP_DECILE_SIGNIFICANCE_FILENAME, TOP_DECILE_PAIRWISE_FILENAME,
+        TOP_DECILE_DRIFT_FILENAME, TOP_DECILE_DRIFT_SUMMARY_FILENAME,
+        TOP_DECILE_COHORT_HISTOGRAM_FILENAME, DELIVERY_MODE_TRAJECTORY_FILENAME,
+        DELIVERY_MODE_CONTRASTS_FILENAME, *written,
     ]
     drawn = [record for record in clocks if record.get("drawn")]
     logger.info(
@@ -4908,6 +5722,24 @@ def run_lag_high_kl_analysis(
                     "records": drift_records,
                 },
             },
+        },
+        "top_decile": {
+            "primary_band": TOP_BAND_KEY,
+            "companion_band": SEG_TOP_BAND_KEY,
+            "readouts": [band_column(TOP_BAND_KEY, ANCHOR_FRAC_SUFFIX), *TOP_DECILE_HISTOGRAM_READOUTS],
+            "drift_readouts": list(TOP_DECILE_DRIFT_READOUTS),
+            "significance": [
+                {
+                    key: value for key, value in record.items()
+                    if key not in ("per_window", "pairwise")
+                }
+                for record in top_decile_significance
+            ],
+            "drift_records": top_decile_drift_records,
+        },
+        "delivery_mode": {
+            "metrics": list(DELIVERY_MODE_METRICS),
+            "class_axis_by_clock": delivery_mode_axes,
         },
         "bin_width_hours": float(TRAJECTORY_BIN_HOURS),
         "n_lags": n_lags,
