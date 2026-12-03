@@ -61,29 +61,31 @@ class Acc:
         if by_bin:
             self.binned.add(name)
 
-    def finish(self, gidx, G, tbin, half, tbin30=None):
+    def finish(self, gidx, G, tbin, half, tbin30=None, n_bins=None):
         """Per-GUID arrays, float32. Where the step asks for it (`by`), mean keys also get `<key>@bin`
-        (G, 4 time-to-delivery bins, ...), `<key>@bin30` (G, 8 half-hour bins, ...) or `<key>@half`
-        (G, 2: odd / even segments of the recording)."""
+        (G, n_bins uniform 30-min TTD bins, ...), `<key>@bin30` (G, n_bins uniform 30-min TTD bins, ...)
+        or `<key>@half` (G, 2: odd / even segments of the recording)."""
+        nb = int(n_bins) if n_bins is not None else core.N_TIME_BINS
+        nb30 = int(n_bins) if n_bins is not None else core.N_TTD30
         out = {}
         for k, s in self.s.items():
             if self.c[k] is None:
                 out[k] = np.zeros((G,) + s.shape[1:])
                 np.add.at(out[k], gidx, s)
                 if k in self.binned:
-                    g = np.zeros((G * 4,) + s.shape[1:])
-                    np.add.at(g, (gidx * 4 + tbin)[tbin >= 0], s[tbin >= 0])
-                    out[k + "@bin"] = g.reshape((G, 4) + s.shape[1:])
+                    g = np.zeros((G * nb,) + s.shape[1:])
+                    np.add.at(g, (gidx * nb + tbin)[tbin >= 0], s[tbin >= 0])
+                    out[k + "@bin"] = g.reshape((G, nb) + s.shape[1:])
                 continue
             with np.errstate(invalid="ignore", divide="ignore"):
                 seg = np.where(self.c[k] > 0, s / np.where(self.c[k] > 0, self.c[k], 1), np.nan)
             tags = [
                 ("", gidx, G),
-                ("@bin", np.where(tbin >= 0, gidx * 4 + tbin, -1), G * 4),
+                ("@bin", np.where(tbin >= 0, gidx * nb + tbin, -1), G * nb),
                 ("@half", gidx * 2 + half, G * 2),
             ]
             if tbin30 is not None:
-                tags.append(("@bin30", np.where(tbin30 >= 0, gidx * core.N_TTD30 + tbin30, -1), G * core.N_TTD30))
+                tags.append(("@bin30", np.where(tbin30 >= 0, gidx * nb30 + tbin30, -1), G * nb30))
             for tag, code, n in tags:
                 if tag not in self.by or (tag and k in self.no_split):
                     continue
@@ -482,7 +484,8 @@ def step_lag_traj(ctx, acc):
     kl_tot = kl_h.sum(-1)                                # (B, A)
     alpha = Pm["alpha"]                                  # (B, A, M, L)
     L = alpha.shape[-1]
-    kl_lag = (kl_h[..., None] * alpha).sum(-2)           # (B, A, L): \tilde{K}_{t,l}
+    kl_h_lag = kl_h[..., None] * alpha                   # (B, A, M, L): per-head KLD-scaled lag
+    kl_lag = kl_h_lag.sum(-2)                            # (B, A, L): \tilde{K}_{t,l}
     attn_avg = alpha.mean(-2)                            # (B, A, L)
     lags = torch.arange(L, device=alpha.device, dtype=alpha.dtype)
     pos_kl = ak & torch.isfinite(kl_tot) & (kl_tot > 0)
@@ -491,6 +494,8 @@ def step_lag_traj(ctx, acc):
     elag_attn = (attn_avg * lags).sum(-1).masked_fill(~ak, torch.nan)
     elag_h = _elag(alpha, ak)
     argmax_kl = kl_lag.argmax(-1).to(alpha.dtype).masked_fill(~pos_kl, torch.nan)
+    argmax_idx = kl_lag.argmax(-1).clamp(0, L - 1)
+    argmax_oh = torch.nn.functional.one_hot(argmax_idx, num_classes=L).to(alpha.dtype)
 
     kl_edges = ctx.run["kl_edges"]
     kl_q90 = float(kl_edges[9])
@@ -541,6 +546,12 @@ def step_lag_traj(ctx, acc):
 
     acc.mean("prof_h_all", p, alpha, c0, split=False)
     acc.mean("prof_h_top", p, alpha, top_mask, split=False)
+    acc.mean("prof_h_kl_all", p, kl_h_lag, c0, split=False)
+    acc.mean("prof_h_kl_top", p, kl_h_lag, top_mask, split=False)
+
+    acc.mean("argmax_hist_top", p, argmax_oh, top_mask)
+    acc.mean("argmax_hist_rest", p, argmax_oh, rest_mask & pos_kl)
+    acc.mean("argmax_hist_seg_top", p, argmax_oh, seg_top_mask)
 
     edges_t = torch.as_tensor(kl_edges[1:-1], device=kl_tot.device, dtype=kl_tot.dtype)
     dec_idx = torch.searchsorted(edges_t, kl_tot.contiguous(), right=True).clamp(0, 9)

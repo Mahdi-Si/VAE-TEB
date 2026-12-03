@@ -31,8 +31,22 @@ TIGHT, WIDE = (20.0, 0.05), (40.0, 0.10)   # surA calipers: minutes to delivery,
 MAX_EDGES = 40                # caliper-eligible donors kept per recipient (speed)
 CLASSES = ("acidosis", "hie", "healthy_bg", "healthy_no_bg")
 SUBGROUPS = tuple(f"{c}_{m}" for c in CLASSES for m in ("cs", "no_cs"))
-TIME_BINS = (0.0, 30.0, 60.0, 120.0, 240.0)    # minutes before delivery
-TTD_HALF_HOUR_BINS = (0.0, 30.0, 60.0, 90.0, 120.0, 150.0, 180.0, 210.0, 240.0)
+TTD_BIN_MIN = 30.0                      # uniform 30-minute width for every TTD bin
+DEFAULT_MAX_HOURS = 6.0                 # default time-to-delivery horizon (hours)
+
+
+def make_ttd_bins(max_hours: float = DEFAULT_MAX_HOURS, bin_min: float = TTD_BIN_MIN) -> tuple[float, ...]:
+    """Uniform ``bin_min``-minute edges from 0 up to ``max_hours`` hours before delivery."""
+    max_min = float(max_hours) * 60.0
+    if max_min <= 0.0 or float(bin_min) <= 0.0:
+        raise ValueError(f"max_hours ({max_hours}) and bin_min ({bin_min}) must be positive")
+    n = max(1, int(math.ceil(max_min / float(bin_min) - 1e-9)))
+    return tuple(round(i * float(bin_min), 6) for i in range(n + 1))
+
+
+TIME_BINS = make_ttd_bins(DEFAULT_MAX_HOURS, TTD_BIN_MIN)   # 0, 30, 60, ..., 360 min (12 bins)
+TTD_HALF_HOUR_BINS = TIME_BINS                              # uniform 30-minute grid everywhere
+N_TIME_BINS = len(TIME_BINS) - 1
 N_TTD30 = len(TTD_HALF_HOUR_BINS) - 1
 
 

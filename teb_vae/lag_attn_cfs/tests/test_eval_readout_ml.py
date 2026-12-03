@@ -43,7 +43,7 @@ def _synthetic_collection(
             "hie_no_cs", "hie_cs",
         ]
 
-    hours_grid = np.array([3.75, 3.25, 2.75, 2.25, 1.75, 1.25, 0.75, 0.25])
+    hours_grid = np.arange(5.75, 0.0, -0.5)
     seg_rows = []
     kld_dim_list, kld_head_list = [], []
     lag_prof_list, attn_prof_list, lag_null_list = [], [], []
@@ -102,8 +102,8 @@ def _synthetic_collection(
                     ent_val = 1.6 - 0.6 * late_ramp + rng.normal(0.0, 0.05)
                     lag_peak_idx = int(np.clip(round(3 + 6 * late_ramp), 0, n_lags - 1))
                 elif signal_mode == "slope_only_matched_mean":
-                    # Matched overall mean (~1.0), only slope rises in adverse vs falls in healthy.
-                    centered_h = -(h - 2.0)  # positive closer to delivery
+                    # Matched overall mean (~1.2), only slope rises in adverse vs falls in healthy.
+                    centered_h = -(h - 3.0)  # positive closer to delivery
                     slope_term = 0.6 * centered_h if is_adv else -0.6 * centered_h
                     kl_raw = 1.2 + slope_term + rng.normal(0.0, 0.05)
                     gap_val = 0.3 + 0.3 * slope_term + rng.normal(0.0, 0.04)
@@ -329,16 +329,22 @@ def test_ttd_classification_detects_late_divergence_and_trajectory_slope(tmp_pat
     ttd_df, ttd_sum = analysis.fit_ttd_classification(
         seg1, fdf1, sets1, fam1, seed=4, n_splits=3, n_repeats=1, n_boot=40
     )
+    w6 = analysis.make_ttd_windows(6.0)
+    w8 = analysis.make_ttd_windows(8.0)
+    assert len(w6) == 12 and len(w8) == 16
+    assert all(np.isclose(hi - lo, 0.5) for _, lo, hi in w8)
+
     w_adv = ttd_df[
-        (ttd_df["mode"] == "window_1h")
+        (ttd_df["mode"] == "window_0_5h")
         & (ttd_df["task"] == "adverse_vs_healthy")
         & (ttd_df["feature_set"] == "all_static")
         & (ttd_df["model"] == "logistic_l2")
     ].set_index("window_label")
-    early_1h_mean = 0.5 * (float(w_adv.loc["3-4h", "auroc"]) + float(w_adv.loc["2-3h", "auroc"]))
-    assert early_1h_mean < 0.68
+    early_bins = ("5.5-6h", "5-5.5h", "4.5-5h", "4-4.5h")
+    early_05h_mean = float(np.mean([float(w_adv.loc[lbl, "auroc"]) for lbl in early_bins]))
+    assert early_05h_mean < 0.68
     assert float(ttd_sum["matched_early_late"]["adverse_vs_healthy"]["early_auroc"]) < 0.65
-    assert float(w_adv.loc["0-1h", "auroc"]) > 0.85
+    assert float(w_adv.loc["0-0.5h", "auroc"]) > 0.85
     assert float(ttd_sum["matched_early_late"]["adverse_vs_healthy"]["delta_late_minus_early"]) > 0.25
 
     cum = ttd_df[
@@ -347,7 +353,7 @@ def test_ttd_classification_detects_late_divergence_and_trajectory_slope(tmp_pat
         & (ttd_df["feature_set"] == "cumulative_trajectory")
         & (ttd_df["model"] == "logistic_l2")
     ].set_index("window_label")
-    assert float(cum.loc["up_to_0h", "auroc"]) > float(cum.loc["up_to_3h", "auroc"]) + 0.15
+    assert float(cum.loc["up_to_0h", "auroc"]) > float(cum.loc["up_to_5.5h", "auroc"]) + 0.15
 
     # Case 2: Matched whole-recording mean, opposite trajectory slope.
     ctx2, out2 = _synthetic_collection(tmp_path / "slope", n_per_subgroup=4, seed=5, signal_mode="slope_only_matched_mean", with_sidecars=False)

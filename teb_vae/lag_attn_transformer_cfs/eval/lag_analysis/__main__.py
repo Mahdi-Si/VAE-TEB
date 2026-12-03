@@ -41,6 +41,8 @@ def parse(argv=None):
     p.add_argument("--out", required=True)
     p.add_argument("--config", help="resolved config of the run (loader settings); default: the file beside the checkpoint")
     p.add_argument("--steps", default=",".join(STEPS), help="comma-separated subset of: " + ", ".join(STEPS))
+    p.add_argument("--max-hours", type=float, default=core.DEFAULT_MAX_HOURS,
+                   help="time-to-delivery horizon in hours (always binned in uniform 30-minute bins); default 6.0")
     p.add_argument("--max-guids", type=int, default=0, help="0 = every recording")
     p.add_argument("--batch-size", type=int, default=16)
     p.add_argument("--num-workers", type=int, default=2)
@@ -234,10 +236,11 @@ def main(argv=None):
     T = geo.raw_len // geo.decimation
     centre = 60.0 * float(ds.trim_minutes if getattr(ds, "trim_minutes", None) else 0.0) + core.STEP_S * (geo.warmup + T - geo.horizon - 1) / 2
     minutes = -(ix["epoch"][rows] + centre) / 60.0
-    tbin = np.digitize(minutes, core.TIME_BINS) - 1
-    tbin[(tbin < 0) | (tbin > 3)] = -1
-    tbin30 = np.digitize(minutes, core.TTD_HALF_HOUR_BINS) - 1
-    tbin30[(tbin30 < 0) | (tbin30 >= core.N_TTD30)] = -1
+    ttd_bins = core.make_ttd_bins(args.max_hours)
+    n_ttd_bins = len(ttd_bins) - 1
+    tbin = np.digitize(minutes, ttd_bins) - 1
+    tbin[(tbin < 0) | (tbin >= n_ttd_bins)] = -1
+    tbin30 = tbin
     half = np.zeros(len(rows), int)
     for g in range(len(guids)):
         idx = np.flatnonzero(gidx == g)
@@ -248,7 +251,7 @@ def main(argv=None):
     # Everything that changes a number: checkpoint, rows, shards, stats, loader settings, K, seed and code.
     loader_key = json.dumps(loader_cfg, sort_keys=True, default=str)
     key = hashlib.sha256(f"{sha256(ck)}|{','.join(map(str, rows))}|{sorted(shards)}|{sha256(args.stats)}|{loader_key}|"
-                         f"{args.k_samples}|{args.seed}|{code_version()}".encode()).hexdigest()[:16]
+                         f"{args.k_samples}|{args.seed}|{float(args.max_hours):g}|{code_version()}".encode()).hexdigest()[:16]
     want = [s for s in STEPS if s in args.steps.split(",")]
     unknown = set(args.steps.split(",")) - set(STEPS)
     if unknown:
@@ -343,7 +346,7 @@ def main(argv=None):
             if k == args.stop_after_batches:
                 raise SystemExit(f"stopped after batch {k} (--stop-after-batches); run the same command to resume")
         for s in pending:
-            arrays = accs[s].finish(gidx, len(guids), tbin, half, tbin30=tbin30)
+            arrays = accs[s].finish(gidx, len(guids), tbin, half, tbin30=tbin30, n_bins=n_ttd_bins)
             if s == "lag_traj":
                 arrays["kl_edges"] = np.asarray(run["kl_edges"], dtype=np.float64)
             np.savez_compressed(out / "steps" / f"{s}.npz", guid=guids.astype(str), subgroup=sub_of.astype(str), key=key, **arrays)
@@ -385,6 +388,7 @@ def main(argv=None):
         "versions": {"python": platform.python_version(), "torch": torch.__version__, "numpy": np.__version__, "platform": platform.platform()},
         "shards": [{"path": str(p), "subgroup": core.subgroup_of(p), "rows": int(c)} for p, c in zip(ds.paths, counts)],
         "stats": str(args.stats), "n_guids": int(len(guids)), "n_segments": int(len(rows)),
+        "max_hours": float(args.max_hours), "ttd_bins_min": list(ttd_bins),
         "guids_per_subgroup": {str(s): int((sub_of == s).sum()) for s in np.unique(sub_of)},
         "args": {k: v for k, v in vars(args).items()}, "skipped": skipped, "notes": notes,
         "started": info.get("started") or time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t_start)),
@@ -419,6 +423,7 @@ RUN_ARGS = {
     # Resolved training config; None = the resolved_config.yaml beside the checkpoint.
     "config": None,
     "steps": None,        # None = all steps; or e.g. "gain,shift,events"
+    "max_hours": None,    # None = 6.0 hours before delivery (always uniform 30-min bins)
     "max_guids": None,    # None = every recording; a small number for a quick try
     "batch_size": None,   # None = 16
     "num_workers": None,  # None = 2
