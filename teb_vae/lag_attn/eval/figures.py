@@ -298,6 +298,10 @@ EMPTY_NOTE = "no finite values"
 #: the fill.
 HISTOGRAM_EDGE_WIDTH = 0.35
 
+#: Weight in points of a violin body's outline: a fine edge, so the translucent body and the
+#: inner box carry the shape and the outline does not read as a second, heavier mark.
+VIOLIN_EDGE_WIDTH = 0.6
+
 #: Panel letters, stamped by :func:`render_figure` on every figure with more than one data panel,
 #: in the order the axes were created. Lowercase and bold -- the convention of Nature and of the
 #: major ML venues' multi-panel figures.
@@ -1184,7 +1188,7 @@ def violin_panel(
         body.set_alpha(None)
         body.set_facecolor(to_rgba(hue, BODY_ALPHA))
         body.set_edgecolor(hue)
-        body.set_linewidth(plt.rcParams["lines.linewidth"] * 0.8)
+        body.set_linewidth(VIOLIN_EDGE_WIDTH)
 
     # The interior, one mark per populated group, drawn by the helper the binned panel shares --
     # a convention with an edge case worth not owning twice.
@@ -1346,7 +1350,7 @@ def binned_violin_panel(
                 body.set_alpha(None)
                 body.set_facecolor(to_rgba(colour, BODY_ALPHA))
                 body.set_edgecolor(colour)
-                body.set_linewidth(plt.rcParams["lines.linewidth"] * 0.7)
+                body.set_linewidth(VIOLIN_EDGE_WIDTH)
             for position, values in zip(body_positions, bodies):
                 _draw_inner_box(ax, position, values)
         if point_x:

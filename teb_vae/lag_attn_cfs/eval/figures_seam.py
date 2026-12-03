@@ -264,6 +264,8 @@ histogram_panel = figures.histogram_panel
 
 #: The thin dark outline every histogram and bar carries, bound from the shared layer.
 HISTOGRAM_EDGE_WIDTH = figures.HISTOGRAM_EDGE_WIDTH
+#: The fine outline of every violin body, bound from the shared layer.
+VIOLIN_EDGE_WIDTH = figures.VIOLIN_EDGE_WIDTH
 multi_line_panel = figures.multi_line_panel
 ribbon_plot = figures.ribbon_plot
 significance_strip = figures.significance_strip

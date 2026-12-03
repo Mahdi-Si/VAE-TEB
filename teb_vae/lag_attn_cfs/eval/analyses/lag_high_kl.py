@@ -3593,7 +3593,7 @@ def _draw_density_violins(
             for side in (x - width, x + width):
                 ax.plot(
                     side, seconds, drawstyle="steps-mid", color=colour,
-                    linewidth=figures.LINE_HAIRLINE, linestyle="--" if thin else "-", zorder=2,
+                    linewidth=figures.VIOLIN_EDGE_WIDTH, linestyle="--" if thin else "-", zorder=2,
                 )
             low, median, high = quantile_seconds(density, seconds, _DENSITY_QUARTILES)
             ax.vlines(x, low, high, color=figures.COLOR_BLACK, linewidth=weight * 2.0, zorder=3)
