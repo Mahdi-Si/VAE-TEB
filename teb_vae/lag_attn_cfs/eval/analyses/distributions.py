@@ -508,21 +508,21 @@ def draw_density_panel(
         # a count axis every panel would report that rather than the metric.
         #
         # The translucency is on the *face colour* rather than on the artist, which is what lets
-        # the outline stay opaque -- ``alpha`` would fade the border along with the fill and give
-        # back the soft-edged blur this encoding exists to replace. This pass carries the legend
-        # entry, so the swatch is the mark actually on the page rather than half of it.
+        # the thin black edge stay opaque -- ``alpha`` would fade the edge along with the fill. The
+        # edge is the same black hairline as every other histogram and bar chart of the run. This
+        # pass carries the legend entry, so the swatch is the mark actually on the page.
         ax.hist(
             values, bins=edges, density=True, histtype="stepfilled",
-            color=to_rgba(colour, FILL_ALPHA), edgecolor=colour,
-            linewidth=figures.LINE_HAIRLINE, zorder=FILL_ZORDER,
+            color=to_rgba(colour, FILL_ALPHA), edgecolor=figures.COLOR_BLACK,
+            linewidth=figures.HISTOGRAM_EDGE_WIDTH, zorder=FILL_ZORDER,
             label=group,
         )
-        # The same staircase re-stroked above every fill, and deliberately unlabelled so the legend
-        # keeps one row per cohort. Identical geometry, colour and weight to the border above, so
-        # it restores that border where a later cohort covered it rather than adding a second mark.
+        # The staircase re-stroked above every fill, and deliberately unlabelled so the legend
+        # keeps one row per cohort. Same colour and weight as the bin edges, so it restores the
+        # outline where a later cohort's fill covered it rather than adding a second mark.
         ax.hist(
             values, bins=edges, density=True, histtype="step",
-            color=colour, linewidth=figures.LINE_HAIRLINE, zorder=OUTLINE_ZORDER,
+            color=figures.COLOR_BLACK, linewidth=figures.HISTOGRAM_EDGE_WIDTH, zorder=OUTLINE_ZORDER,
         )
         drawn.append(group)
 

@@ -231,7 +231,7 @@ def test_the_fill_is_translucent_and_its_border_is_not() -> None:
     # An artist alpha would have been applied to the edge as well, and the assertion above would
     # still pass on the *stored* colour while the drawn border faded.
     assert all(alpha is None for alpha in artist_alphas)
-    assert all(width == pytest.approx(figures_seam.LINE_HAIRLINE) for width in widths)
+    assert all(width == pytest.approx(figures_seam.HISTOGRAM_EDGE_WIDTH) for width in widths)
 
 
 def test_every_outline_is_drawn_above_every_fill() -> None:
