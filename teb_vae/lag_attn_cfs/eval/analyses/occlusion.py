@@ -276,7 +276,6 @@ def _announcement(model: Any) -> Optional[torch.Tensor]:
     return availability if isinstance(availability, torch.Tensor) else None
 
 
-@torch.no_grad()
 def _epochs(batch: Any) -> np.ndarray:
     """The per-segment start time in seconds, as ``float64``, or all-``NaN`` when absent.
 
@@ -311,6 +310,7 @@ def _epochs(batch: Any) -> np.ndarray:
     return array
 
 
+@torch.no_grad()
 def collect_batch(
     task: Any,
     batch: Any,

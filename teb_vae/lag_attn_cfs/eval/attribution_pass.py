@@ -1050,6 +1050,28 @@ def _reduce_rows(
 # =============================================================================
 # The pass over the selected segments
 # =============================================================================
+def attribution_batch_size(loader: Any, anchors_per_segment: int) -> int:
+    r"""Segments per attribution batch, so one batch expands to at most one IG chunk of rows.
+
+    Each segment becomes ``anchors_per_segment`` rows, and Captum raises its internal batch to the
+    row count, so the rows of one batch run forward and backward together. A loader of $B$
+    segments therefore costs $B \cdot a$ full-sequence backward passes at once, where $a$ is
+    ``anchors_per_segment``. The cap is
+    $$B' = \min\left(B, \max\left(1, \left\lfloor \frac{I}{a} \right\rfloor\right)\right),$$
+    with $I$ = :data:`~.attributions.IG_INTERNAL_BATCH_SIZE`. The anchor choice is per segment,
+    so the results do not depend on $B'$; only the peak memory does.
+
+    Args:
+        loader: The evaluation dataloader, read for its batch size.
+        anchors_per_segment: Rows each segment expands to.
+
+    Returns:
+        The batch size for :func:`~teb_vae.lag_attn_cfs.eval.dataset_rows.subset_loader`.
+    """
+    loader_size = max(1, int(getattr(loader, "batch_size", None) or 1))
+    return min(loader_size, max(1, core.IG_INTERNAL_BATCH_SIZE // max(1, int(anchors_per_segment))))
+
+
 def run_segments(
     task: Any,
     loader: Any,
@@ -1090,7 +1112,7 @@ def run_segments(
         {key: None for key in (example_key(row) for _, row in selected.iterrows()) if key is not None}
         if examples else None
     )
-    batch_size = max(1, int(getattr(loader, "batch_size", None) or 1))
+    batch_size = attribution_batch_size(loader, anchors_per_segment)
     segments = subset_loader(loader, list(selected["dataset_index"]), batch_size=batch_size)
     position = 0
     n_batches = 0
@@ -1421,7 +1443,7 @@ def trace_recording(
     Returns:
         One trace per segment that scored an anchor, in dataset order.
     """
-    batch_size = max(1, int(getattr(loader, "batch_size", None) or 1))
+    batch_size = attribution_batch_size(loader, anchors_per_segment)
     segments = subset_loader(loader, list(rows["dataset_index"]), batch_size=batch_size)
     gathered: List[traces.SegmentTrace] = []
     position = 0
