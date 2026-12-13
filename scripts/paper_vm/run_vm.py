@@ -1,0 +1,139 @@
+"""Paper evals of checkpoint 199 on one GPU machine. Edit RUN_ARGS at the bottom and press Run (PyCharm), or
+`python scripts/paper_vm/run_vm.py`. Works from any working directory: it moves to the repo root itself.
+
+Steps (each skipped when its output exists, so pressing Run again resumes):
+ 0. inputs: if the checkpoint, stats or minimal files are missing and `inputs_tar` exists, check its SHA-256 and unpack
+    it at the repo root (it holds tmp/dataset/*.hdf5, tmp/server_stats_2026-11-18/, tmp/checkpoint199/).
+ 1. build_population.py -> `data` (re-cut at `overlap`, healthy balanced, stock builder, all in test/).
+ 2. per horizon H in `horizons`: subset_shards.py (H < last_hours), lag analysis, main eval + verify.
+ 3. population_dump.py over `data` (`run_dump`).
+ 4. `out`/send_to_claude.tar: tables only (no png/pdf/html). Send that file.
+Logs: `out`/logs/*.log; one line per step in `out`/logs/run_vm.log.
+"""
+import glob, hashlib, os, shutil, subprocess, sys, tarfile, time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+HERE = "scripts/paper_vm"
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 24), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def main(a):
+    os.chdir(ROOT)
+    out, py = a["out"], sys.executable
+    data = a["data"] or f"tmp/dataset/pop_last{a['last_hours']:g}h_ov{a['overlap']:g}"
+    os.makedirs(f"{out}/logs", exist_ok=True)
+
+    def log(msg):
+        line = f"[{time.strftime('%F %T')}] {msg}"
+        print(line, flush=True)
+        open(f"{out}/logs/run_vm.log", "a").write(line + "\n")
+
+    def run(cmd, name, check=True):
+        log(f"start {name}: {' '.join(cmd)}")
+        with open(f"{out}/logs/{name}.log", "a") as lf:
+            p = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+            for line in p.stdout:
+                sys.stdout.write(line); lf.write(line)
+            rc = p.wait()
+        log(f"end {name}: exit {rc}")
+        if rc and check:
+            raise SystemExit(f"{name} failed (exit {rc}); see {out}/logs/{name}.log. Fix and press Run again to resume.")
+
+    minimal = [f"{a['minimal_dir']}/{c}.hdf5" for c in ("acidosis", "healthy", "hie")]
+    cfg = os.path.join(os.path.dirname(a["ckpt"]), "resolved_config.yaml")
+    needed = [a["ckpt"], cfg, a["stats"], *minimal]
+    if not all(map(os.path.exists, needed)) and a["inputs_tar"] and os.path.exists(a["inputs_tar"]):
+        log(f"checking {a['inputs_tar']}")
+        got = sha256(a["inputs_tar"])
+        if got != a["inputs_sha256"]:
+            raise SystemExit(f"{a['inputs_tar']}: SHA-256 {got}, expected {a['inputs_sha256']}; copy it again")
+        with tarfile.open(a["inputs_tar"]) as t:
+            try:
+                t.extractall(ROOT, filter="data")
+            except TypeError:                                 # Python without tar extraction filters
+                t.extractall(ROOT)
+        log("inputs unpacked")
+    missing = [p for p in needed if not os.path.exists(p)]
+    if missing:
+        raise SystemExit(f"missing inputs: {missing}")
+    import torch
+    log(f"repo {ROOT}; HEAD {subprocess.run(['git', 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()}; "
+        f"torch {torch.__version__}; GPU {torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'NONE'}; "
+        f"free disk {shutil.disk_usage(ROOT).free / 1e9:.0f} GB")
+    if not torch.cuda.is_available():
+        raise SystemExit("no CUDA GPU visible to this interpreter: pick the right Python interpreter in PyCharm")
+
+    if not os.path.isdir(f"{data}/test"):
+        run([py, f"{HERE}/build_population.py", "--minimal-paths", *minimal, "--output-dir", data,
+             "--last-hours", str(a["last_hours"]), "--overlap", str(a["overlap"]),
+             "--balance-healthy" if a["balance_healthy"] else "--no-balance-healthy", "--device", a["device"]], "build")
+    if a["build_only"]:
+        log("build_only: stopping after the build"); return
+
+    for h in a["horizons"]:
+        test = f"{data}/test" if h == a["last_hours"] else f"{data}_last{h:g}h/test"
+        if not os.path.isdir(test):
+            run([py, f"{HERE}/subset_shards.py", "--src", f"{data}/test", "--hours", str(h), "--out", test], f"subset_{h:g}h")
+        lag = f"{out}/lag_analysis_last{h:g}h"
+        if not os.path.isdir(lag + "_send"):
+            run([py, "-m", "teb_vae.lag_attn_transformer_cfs.eval.lag_analysis", "--checkpoint", a["ckpt"],
+                 "--shards", f"{test}/*.hdf5", "--stats", a["stats"], "--out", lag, "--max-hours", str(h), "--max-guids", "0",
+                 "--batch-size", str(a["lag_batch"]), "--num-workers", str(a["lag_workers"]), "--device", a["device"]],
+                f"lag_analysis_{h:g}h")
+        ev = f"{out}/eval_last{h:g}h"
+        if not os.path.isdir(f"{ev}/eval_results_send"):
+            ov = f"{out}/eval_overrides_last{h:g}h.yaml"
+            run([py, f"{HERE}/make_overrides.py", "--test-dir", test, "--stats", a["stats"], "--out", ov,
+                 "--batch-size", str(a["eval_batch"]), "--oracle-cap", str(a["oracle_cap"]), "--max-hours", str(h)],
+                f"overrides_{h:g}h")
+            run([py, "-m", "teb_vae.lag_attn_transformer_cfs.eval.run", "--checkpoint", a["ckpt"], "--overrides", ov,
+                 "--output-dir", ev, "--device", a["device"]], f"eval_{h:g}h")
+            run([py, "-m", "teb_vae.lag_attn_transformer_cfs.eval.verify", f"{ev}/eval_results/summary.json"],
+                f"verify_{h:g}h", check=False)
+
+    if a["run_dump"] and not os.path.exists(f"{out}/population_dump/arrays.npz"):
+        run([py, f"{HERE}/population_dump.py", "--checkpoint", a["ckpt"], "--stats", a["stats"], "--data", data,
+             "--out", f"{out}/population_dump", "--batch", "64"], "population_dump")
+
+    for f in ("selection.csv", "split_guids.csv", "dataset_files.yaml"):
+        if os.path.exists(f"{data}/{f}"):
+            shutil.copy(f"{data}/{f}", out)
+    pack = f"{out}/send_to_claude.tar"
+    items = sorted(glob.glob(f"{out}/*_send") + glob.glob(f"{out}/eval_last*/eval_results_send") + glob.glob(f"{out}/*.yaml")
+                   + glob.glob(f"{out}/*.csv") + [p for p in (f"{out}/population_dump", f"{out}/logs") if os.path.exists(p)])
+    skip = lambda ti: None if ti.name.endswith((".png", ".pdf", ".html")) else ti  # noqa: E731
+    with tarfile.open(pack, "w") as t:
+        for p in items:
+            t.add(p, arcname=os.path.relpath(p, out), filter=skip)
+    log(f"DONE. Send {os.path.abspath(pack)} ({os.path.getsize(pack) / 1e6:.0f} MB), SHA-256 {sha256(pack)}")
+
+
+RUN_ARGS = dict(
+    inputs_tar="vm_inputs.tar",                       # put the tar at the repo root; unpacked once if inputs are missing
+    inputs_sha256="e9b14a4e058222fd53b7b702de1bc714ae61a59cc5c3dbb857a82096651a339c",
+    ckpt="tmp/checkpoint199/lag-attn-trf-cfs-epoch=199 - Copy.ckpt",   # resolved_config.yaml beside it
+    stats="tmp/server_stats_2026-11-18/server_stats_2026-11-18.hdf5",  # the TRAINING stats
+    minimal_dir="tmp/dataset",                        # acidosis.hdf5 healthy.hdf5 hie.hdf5
+    last_hours=12,
+    overlap=0.5,                                      # 0.5879 = decoded steps tile each recording exactly
+    balance_healthy=True,
+    horizons=[12, 4],                                 # each: lag analysis + main eval; [12] halves the time
+    build_only=False,                                 # True: stop after the dataset build (step 1)
+    data=None,                                        # None: tmp/dataset/pop_last12h_ov0.5
+    out="tmp/paper_eval_vm",
+    device="cuda:0",
+    lag_batch=64, lag_workers=4,
+    eval_batch=128,
+    oracle_cap=16384,                                 # sufficiency probe cache: ~0.25 MB host RAM per segment
+    run_dump=True,
+)
+
+if __name__ == "__main__":
+    main(RUN_ARGS)
