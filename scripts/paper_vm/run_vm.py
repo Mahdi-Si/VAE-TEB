@@ -46,6 +46,10 @@ def main(a):
         if rc and check:
             raise SystemExit(f"{name} failed (exit {rc}); see {out}/logs/{name}.log. Fix and press Run again to resume.")
 
+    if a["fold_shards"]:                              # minimal-format files made from built fold shards
+        a = dict(a, minimal_dir=f"{out}/minimal_from_folds", inputs_tar=None)
+        if not os.path.exists(f"{a['minimal_dir']}/hie.hdf5"):
+            run([py, f"{HERE}/fold_to_minimal.py", "--shards", *a["fold_shards"], "--out", a["minimal_dir"]], "fold_to_minimal")
     minimal = [f"{a['minimal_dir']}/{c}.hdf5" for c in ("acidosis", "healthy", "hie")]
     cfg = os.path.join(os.path.dirname(a["ckpt"]), "resolved_config.yaml")
     needed = [a["ckpt"], cfg, a["stats"], *minimal]
@@ -74,6 +78,10 @@ def main(a):
         run([py, f"{HERE}/build_population.py", "--minimal-paths", *minimal, "--output-dir", data,
              "--last-hours", str(a["last_hours"]), "--overlap", str(a["overlap"]),
              "--balance-healthy" if a["balance_healthy"] else "--no-balance-healthy", "--device", a["device"]], "build")
+    chk = f"{out}/check_rebuild.json"
+    if a["fold_shards"] and not os.path.exists(chk):
+        run([py, f"{HERE}/check_rebuild.py", "--rebuilt", f"{data}/test", "--source", *a["fold_shards"], "--out", chk],
+            "check_rebuild")
     if a["build_only"]:
         log("build_only: stopping after the build"); return
 
@@ -107,7 +115,7 @@ def main(a):
             shutil.copy(f"{data}/{f}", out)
     pack = f"{out}/send_to_claude.tar"
     items = sorted(glob.glob(f"{out}/*_send") + glob.glob(f"{out}/eval_last*/eval_results_send") + glob.glob(f"{out}/*.yaml")
-                   + glob.glob(f"{out}/*.csv") + [p for p in (f"{out}/population_dump", f"{out}/logs") if os.path.exists(p)])
+                   + glob.glob(f"{out}/*.csv") + glob.glob(f"{out}/*.json") + [p for p in (f"{out}/population_dump", f"{out}/logs") if os.path.exists(p)])
     skip = lambda ti: None if ti.name.endswith((".png", ".pdf", ".html")) else ti  # noqa: E731
     with tarfile.open(pack, "w") as t:
         for p in items:
@@ -116,10 +124,20 @@ def main(a):
 
 
 RUN_ARGS = dict(
+    # Data source A: built fold shards on this machine (quality build). All splits are used alike as evaluation data.
+    # Use the k-fold set of the SAME build as the checkpoint's pretraining set (2026-11-18): its GUIDs are disjoint
+    # from pretraining by construction. Set to None to use source B.
+    fold_shards=[
+        "/data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/k_fold_cross_validation_dataset/fold_1/train/*.hdf5",
+        "/data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/k_fold_cross_validation_dataset/fold_1/val/*.hdf5",
+        "/data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/k_fold_cross_validation_dataset/fold_1/test/*.hdf5",
+        "/data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/k_fold_cross_validation_dataset/test/*.hdf5",  # holdout mode
+    ],
+    # Data source B: the minimal export (vm_inputs.tar at the repo root, unpacked once if inputs are missing).
     inputs_tar="vm_inputs.tar",                       # put the tar at the repo root; unpacked once if inputs are missing
     inputs_sha256="e9b14a4e058222fd53b7b702de1bc714ae61a59cc5c3dbb857a82096651a339c",
-    ckpt="tmp/checkpoint199/lag-attn-trf-cfs-epoch=199 - Copy.ckpt",   # resolved_config.yaml beside it
-    stats="tmp/server_stats_2026-11-18/server_stats_2026-11-18.hdf5",  # the TRAINING stats
+    ckpt="tmp/checkpoint199/lag-attn-trf-cfs-epoch=199 - Copy.ckpt",   # checkpoint 199; resolved_config.yaml beside it
+    stats="/data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/stats.hdf5",  # the TRAINING stats (stat_path of its config)
     minimal_dir="tmp/dataset",                        # acidosis.hdf5 healthy.hdf5 hie.hdf5
     last_hours=12,
     overlap=0.5,                                      # 0.5879 = decoded steps tile each recording exactly

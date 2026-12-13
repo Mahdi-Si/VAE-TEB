@@ -2,24 +2,31 @@
 
 This folder is tracked in the repo at `scripts/paper_vm/`; the VM needs a checkout that contains it.
 
-## What the VM needs
+## Data sources
 
-- `tmp/checkpoint199/lag-attn-trf-cfs-epoch=199 - Copy.ckpt`, with its `resolved_config.yaml` in the same folder.
-- `tmp/server_stats_2026-11-18/server_stats_2026-11-18.hdf5`: the training stats.
-- The minimal export `acidosis.hdf5`, `healthy.hdf5` and `hie.hdf5` in `tmp/dataset/` (about 570 MB). Expected SHA-256 values:
-  - acidosis `12b04fda…db7dab0`
-  - healthy `53ed4aed…01f53dd9`
-  - hie `49a1167a…742a72f400`
-- A Python environment with torch (CUDA), h5py, pandas, pyyaml and the repo's requirements.
+**A. Built fold shards (default, `fold_shards` in `RUN_ARGS`).** These are the HDF5 files that `build_fold_datasets.py` writes; use fold 1, all splits, as evaluation data. Pick the k-fold set of the same build as the checkpoint's pretraining set (2026-11-18): its GUIDs are disjoint from pretraining by construction.
+
+`fold_to_minimal.py` turns the shards into the minimal-export format:
+
+- `fhr_raw`/`up_raw` become the pre-fill signals.
+- The REPAIRED bit of `fhr_quality` becomes the repair mask.
+- `weight`, labels and stage times are copied.
+
+`build_population.py` then re-cuts them, and `check_rebuild.py` compares every rebuilt window that lands on a fold window against it: features, quality bits, weight and build attributes. If any of these differ, the run stops before the evals.
+
+**B. The minimal export (`fold_shards=None`).** Put `vm_inputs.tar` at the repo root; it is unpacked once.
+
+Either way the machine needs checkpoint 199 (with `resolved_config.yaml` beside it), the training stats, and a Python environment with CUDA torch and the repo requirements. Set `ckpt` and `stats` in `RUN_ARGS`.
 
 ## Run
 
 Open `scripts/paper_vm/run_vm.py`, set `RUN_ARGS` at the bottom, and press Run. It moves to the repo root itself. From a terminal, `python scripts/paper_vm/run_vm.py` does the same.
 
-If `vm_inputs.tar` sits at the repo root and the inputs are missing, the script checks the tar's SHA-256 and unpacks it. The main settings in `RUN_ARGS`:
+The main settings in `RUN_ARGS`:
 
 | Key | Default | Meaning |
 |---|---|---|
+| `fold_shards` | fold 1 train/val/test globs | Source A; `None` for source B. |
 | `overlap` | 0.5 | Window overlap. 0.5879 makes the decoded steps tile each recording exactly. |
 | `horizons` | `[12, 4]` | One lag analysis and one main eval per horizon. `[12]` halves the time. |
 | `balance_healthy` | True | False keeps every healthy recording. |
@@ -49,3 +56,4 @@ The steps:
 - Windows are spaced 660 s apart.
 - Balancing cut healthy from 40 to 18 recordings, matching the 18 adverse ones. The subgroup mix went from 2/7/4/27 to 1/3/2/12.
 - `subset_shards.py`, `make_overrides.py` and `population_dump.py` all ran. The eval and the lag analysis were not run here.
+- 2026-12-12: `fold_to_minimal.py` on 4 shards of `split_last4h_gap10` (1,849 windows) matched the real minimal export in every field the build reads. The rebuild from those shards passed `check_rebuild.py` with zero difference on 400 windows.
