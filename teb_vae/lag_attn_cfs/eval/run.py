@@ -70,11 +70,15 @@ one, and a second reconstruction here would be a second place for the two to dis
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import math
+import multiprocessing as mp
 import os
 import sys
 import time
+import traceback
+from concurrent.futures import Future, ProcessPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -109,7 +113,11 @@ from teb_vae.lag_attn_cfs.causal_warmup import (  # noqa: E402
     WarmupBudget,
     resolve_warmup_budget,
 )
-from teb_vae.lag_attn_cfs.eval._reuse import configure_numerics, subsample_indices  # noqa: E402
+from teb_vae.lag_attn_cfs.eval._reuse import (  # noqa: E402
+    configure_numerics,
+    report as shared_report,
+    subsample_indices,
+)
 from teb_vae.lag_attn_cfs.eval.analyses import (  # noqa: E402
     GROUPED_FRAMES_KEY,
     AnalysisContext,
@@ -635,11 +643,25 @@ def shuffled_control_loader(loader: DataLoader, seed: int) -> DataLoader:
     Returns:
         A new single-process loader over the same dataset.
     """
+    raw_ds = loader.dataset.dataset if isinstance(loader.dataset, Subset) else loader.dataset
+    is_hdf5_ds = hasattr(raw_ds, "index_map") and hasattr(raw_ds, "paths")
+    # Use multi-worker prefetching with ``persistent_workers=False`` on large CUDA HDF5 runs so
+    # workers decompress shards asynchronously without triggering the multi-pass persistent-worker
+    # HDF5 truncation bug. Tiny test fixtures and non-CUDA runs stay single-process.
+    use_workers = (
+        min(4, max(1, (os.cpu_count() or 2) // 2))
+        if torch.cuda.is_available() and is_hdf5_ds and len(loader.dataset) >= 256
+        else 0
+    )
     return DataLoader(
         loader.dataset,
         batch_size=loader.batch_size,
         sampler=RandomSampler(loader.dataset, generator=torch.Generator().manual_seed(int(seed))),
-        num_workers=0,
+        num_workers=use_workers,
+        persistent_workers=False,
+        multiprocessing_context="spawn" if use_workers else None,
+        prefetch_factor=2 if use_workers else None,
+        pin_memory=torch.cuda.is_available() and is_hdf5_ds,
         drop_last=False,
         collate_fn=loader.collate_fn,
     )
@@ -778,6 +800,99 @@ def _relative_files(emitted: Dict[str, Any], base: Path) -> Dict[str, Any]:
     return emitted
 
 
+#: Table-only analyses that never touch ``context.task`` or ``context.loader`` and can execute
+#: concurrently on CPU worker processes while GPU analyses run in the main process.
+_CPU_INDEPENDENT_ANALYSES = frozenset({
+    "forecast",
+    "coupling",
+    "perm_control",
+    "latent",
+    "lag_kl",
+    "attention",
+    "calibration",
+    "residual",
+    "distributions",
+    "trajectory",
+    "time_to_delivery",
+    "second_stage",
+    "events",
+    "warmup",
+    "source_null",
+    "lag_clocks",
+    "lag_kld_scaled",
+    "event_gate",
+    "gate_open",
+    "lag_detected",
+    "lag_high_kl",
+    "spectral_skill",
+})
+#: Table-only analyses that optionally read CSVs emitted by earlier CPU analyses.
+_CPU_DEPENDENT_ANALYSES: Dict[str, Tuple[str, ...]] = {
+    "readout_ml": ("lag_high_kl", "spectral_skill"),
+}
+
+#: Per-worker cached ``Collection`` so each spawned CPU worker loads the durable tables once.
+_WORKER_CACHE: Dict[str, Any] = {}
+
+
+def _cpu_analysis_worker_init(output_dir: str, seed: int) -> None:
+    """Initialise one CPU worker process: figure style, numerics, and cached durable tables."""
+    configure_figure_style()
+    configure_numerics(int(seed))
+    _WORKER_CACHE["output_dir"] = output_dir
+    _WORKER_CACHE["collection"] = collect.load_collection(Path(output_dir))
+
+
+def _run_cpu_analysis_in_worker(
+    name: str,
+    fn_module: str,
+    fn_qualname: str,
+    config: Dict[str, Any],
+    eval_config: Dict[str, Any],
+    output_dir: str,
+    probe: Optional[Dict[str, Any]],
+) -> Tuple[str, Optional[Dict[str, Any]], bool, float, Optional[str], Optional[str]]:
+    """Run one pure-CPU table-driven analysis and its grouped fan-out inside a worker process."""
+    started = time.perf_counter()
+    try:
+        mod = importlib.import_module(fn_module)
+        fn = getattr(mod, fn_qualname)
+        collection = _WORKER_CACHE.get("collection")
+        if collection is None or _WORKER_CACHE.get("output_dir") != output_dir:
+            collection = collect.load_collection(Path(output_dir))
+            _WORKER_CACHE["output_dir"] = output_dir
+            _WORKER_CACHE["collection"] = collection
+        ctx = AnalysisContext(collection=collection, config=config, task=None, loader=None)
+        result = fn(ctx, eval_config=eval_config, output_dir=output_dir, probe=probe)
+        if isinstance(result, dict):
+            grouped = emit_grouped_for(result, output_dir)
+            result = {**result, "grouped": grouped} if grouped else result
+        return name, result if isinstance(result, dict) else None, True, time.perf_counter() - started, None, None
+    except Exception as exc:  # noqa: BLE001 - matches Report.step failure isolation
+        return (
+            name,
+            None,
+            False,
+            time.perf_counter() - started,
+            f"{type(exc).__name__}: {exc}",
+            traceback.format_exc(),
+        )
+
+
+def _is_picklable_cpu_analysis(name: str, fn: Any) -> bool:
+    """Return whether ``name`` / ``fn`` is a real module-level pure-CPU analysis callable."""
+    if name not in _CPU_INDEPENDENT_ANALYSES and name not in _CPU_DEPENDENT_ANALYSES:
+        return False
+    mod = getattr(fn, "__module__", None)
+    qual = getattr(fn, "__qualname__", None)
+    if not mod or not qual or "." in qual:
+        return False
+    try:
+        return getattr(importlib.import_module(mod), qual, None) is fn
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def run_analyses(
     report: Report,
     names: Sequence[str],
@@ -788,12 +903,13 @@ def run_analyses(
     output_dir: Any,
     probe: Optional[Dict[str, Any]] = None,
 ) -> None:
-    """Run each analysis under the failure-isolating wrapper, in order.
+    """Run each analysis under the failure-isolating wrapper, parallelising pure-CPU analyses.
 
-    Each writes its own artifacts as it finishes and the step heartbeat is rewritten after every
-    one, so a run killed outright still says how far it got; ``summary.json`` is then assembled
-    from whatever reached ``report.results``. A failure costs the remaining *blocks* of that
-    analysis, not the run.
+    When durable tables are on disk and multiple pure-CPU analyses are selected, runs those
+    table-driven analyses concurrently on a CPU ``ProcessPoolExecutor`` while the main process
+    executes GPU/model-touching analyses on the GPU. Ordering dependencies (``readout_ml`` after
+    ``lag_high_kl``/``spectral_skill``, ``attribution`` after ``occlusion``/``spectral_skill``,
+    and ``cross_subgroup`` last) and failure isolation are strictly preserved.
 
     Args:
         report: The run's report, which owns the step wrapper and the accumulated results.
@@ -804,10 +920,138 @@ def run_analyses(
         output_dir: The results directory.
         probe: The loader probe's record, or ``None`` when this pass did not build a loader.
     """
-    for name in names:
+    out_path = Path(output_dir)
+    cpu_candidates = [
+        n for n in names
+        if _is_picklable_cpu_analysis(n, functions[n])
+    ]
+    can_parallel = (
+        len(cpu_candidates) >= 3
+        and collect.has_collection(out_path)
+        and isinstance(getattr(context, "collection", None), collect.Collection)
+        and os.environ.get("EVAL_SERIAL_ANALYSES", "0") != "1"
+    )
+    if not can_parallel:
+        for name in names:
+            result = report.step(
+                name,
+                functions[name],
+                context,
+                eval_config=eval_config,
+                output_dir=output_dir,
+                probe=probe,
+            )
+            if isinstance(result, dict):
+                grouped = emit_grouped_for(result, output_dir)
+                report.set(name, {**result, "grouped": grouped} if grouped else result)
+            write_steps(report.steps, output_dir)
+        return
+
+    n_workers = min(len(cpu_candidates), min(6, max(2, (os.cpu_count() or 2) // 2)))
+    cpu_indep = [n for n in cpu_candidates if n in _CPU_INDEPENDENT_ANALYSES]
+    cpu_dep = [n for n in cpu_candidates if n in _CPU_DEPENDENT_ANALYSES]
+    cpu_set = set(cpu_candidates)
+    gpu_and_other = [n for n in names if n not in cpu_set and n not in TRAILING_ANALYSES]
+    trailing = [n for n in names if n in TRAILING_ANALYSES]
+
+    # Strip large in-memory lists from probe before pickling across worker processes if absent,
+    # keeping all JSON keys intact (pure-CPU analyses only read scalar/counter probe fields).
+    worker_probe = (
+        None
+        if probe is None
+        else {k: v for k, v in probe.items() if k not in ("guids", "source_files")}
+    )
+    seed = int(eval_config.get("seed", 0))
+    logger.info(
+        f"parallel analyses: dispatching {len(cpu_candidates)} pure-CPU analyses across "
+        f"{n_workers} worker(s) alongside {len(gpu_and_other)} main-process analyses"
+    )
+
+    futures: Dict[str, Future] = {}
+    collected_cpu: Dict[str, Tuple[Optional[Dict[str, Any]], Any]] = {}
+
+    def _finish_future(cname: str) -> None:
+        if cname in collected_cpu or cname not in futures:
+            return
+        _nm, res, ok, elapsed, err, tb = futures[cname].result()
+        rec = shared_report.StepRecord(name=cname, ok=ok, elapsed_s=elapsed, error=err, traceback=tb)
+        if ok:
+            logger.info(f"[{cname}] done in {elapsed:.1f}s (cpu worker)")
+        else:
+            logger.error(f"[{cname}] failed in {elapsed:.1f}s (cpu worker): {err}")
+        collected_cpu[cname] = (res, rec)
+
+    ctx_mp = mp.get_context("spawn")
+    with ProcessPoolExecutor(
+        max_workers=n_workers,
+        mp_context=ctx_mp,
+        initializer=_cpu_analysis_worker_init,
+        initargs=(str(out_path), seed),
+    ) as pool:
+        for cname in cpu_indep:
+            fn = functions[cname]
+            logger.info(f"[{cname}] queued on cpu worker")
+            futures[cname] = pool.submit(
+                _run_cpu_analysis_in_worker,
+                cname,
+                fn.__module__,
+                fn.__qualname__,
+                context.config,
+                eval_config,
+                str(out_path),
+                worker_probe,
+            )
+
+        # Run GPU/main-process analyses while CPU workers process table-driven analyses.
+        # Ensure ``spectral_skill`` finishes before ``attribution`` (which joins its CSV).
+        for gname in gpu_and_other:
+            if gname == "attribution" and "spectral_skill" in futures:
+                _finish_future("spectral_skill")
+            result = report.step(
+                gname,
+                functions[gname],
+                context,
+                eval_config=eval_config,
+                output_dir=output_dir,
+                probe=probe,
+            )
+            if isinstance(result, dict):
+                grouped = emit_grouped_for(result, output_dir)
+                report.set(gname, {**result, "grouped": grouped} if grouped else result)
+            write_steps(report.steps, output_dir)
+
+        # Wait for dependencies of dependent CPU analyses (e.g. readout_ml) and dispatch them.
+        for dname in cpu_dep:
+            for dep in _CPU_DEPENDENT_ANALYSES[dname]:
+                if dep in futures:
+                    _finish_future(dep)
+            fn = functions[dname]
+            logger.info(f"[{dname}] queued on cpu worker")
+            futures[dname] = pool.submit(
+                _run_cpu_analysis_in_worker,
+                dname,
+                fn.__module__,
+                fn.__qualname__,
+                context.config,
+                eval_config,
+                str(out_path),
+                worker_probe,
+            )
+
+        for cname in cpu_candidates:
+            _finish_future(cname)
+
+    for cname in cpu_candidates:
+        res, rec = collected_cpu[cname]
+        report.steps.append(rec)
+        if res is not None:
+            report.set(cname, res)
+    write_steps(report.steps, output_dir)
+
+    for tname in trailing:
         result = report.step(
-            name,
-            functions[name],
+            tname,
+            functions[tname],
             context,
             eval_config=eval_config,
             output_dir=output_dir,
@@ -815,7 +1059,7 @@ def run_analyses(
         )
         if isinstance(result, dict):
             grouped = emit_grouped_for(result, output_dir)
-            report.set(name, {**result, "grouped": grouped} if grouped else result)
+            report.set(tname, {**result, "grouped": grouped} if grouped else result)
         write_steps(report.steps, output_dir)
 
 

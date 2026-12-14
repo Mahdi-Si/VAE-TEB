@@ -14,8 +14,11 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import inspect
 import math
+import os
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -241,7 +244,9 @@ def make_loader(ds, rows, a, b, batch_size, num_workers, donors=True):
     return torch.utils.data.DataLoader(
         Triplets(ds, rows, a, b, donors), batch_size=batch_size, shuffle=False, num_workers=num_workers,
         collate_fn=_collate3, multiprocessing_context="spawn" if num_workers else None,
-        prefetch_factor=2 if num_workers else None)
+        prefetch_factor=2 if num_workers else None,
+        persistent_workers=False,
+        pin_memory=torch.cuda.is_available())
 
 
 # ----------------------------------------------------------------------------- small tensor helpers
@@ -347,6 +352,25 @@ def has_objective_reward_window(task) -> bool:
     return getattr(task, "hparams", {}).get("event_weight_floor") is not None
 
 
+#: Lazily-initialised CPU thread pool for parallel contraction detection (scipy releases the GIL).
+_DETECT_POOL: ThreadPoolExecutor | None = None
+
+
+def _get_detect_pool() -> ThreadPoolExecutor:
+    global _DETECT_POOL
+    if _DETECT_POOL is None:
+        _DETECT_POOL = ThreadPoolExecutor(max_workers=min(8, max(2, os.cpu_count() or 2)))
+    return _DETECT_POOL
+
+
+def supports_no_decode(model) -> bool:
+    """Return whether ``model.forward`` accepts the optional ``decode`` keyword argument."""
+    try:
+        return "decode" in inspect.signature(model.forward).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 def detect(task, batch):
     r"""Run the model's contraction detector on each segment of a batch.
 
@@ -370,11 +394,19 @@ def detect(task, batch):
     up, w = batch.up.double().cpu().numpy(), batch.weight.double().cpu().numpy()
     uv = getattr(batch, "up_valid", None)
     uv = None if uv is None else uv.cpu().numpy()
-    reward, events = np.zeros(w.shape, bool), []
-    for i in range(len(w)):
-        ev = EW._detect_events(up[i], w[i], decimation=dec, detector=task._event_detector(),
-                               raw_valid=None if uv is None else uv[i])
-        events.append(ev)
+    detector = task._event_detector()
+    reward = np.zeros(w.shape, bool)
+
+    def _one(i: int):
+        return EW._detect_events(
+            up[i], w[i], decimation=dec, detector=detector, raw_valid=None if uv is None else uv[i]
+        )
+
+    if len(w) >= 4:
+        events = list(_get_detect_pool().map(_one, range(len(w))))
+    else:
+        events = [_one(i) for i in range(len(w))]
+    for i, ev in enumerate(events):
         for o in (np.asarray(ev["onset_raw"], np.int64) + dec - 1) // dec:
             reward[i, o:o + REWARD_STEPS + 1] = True
     return torch.from_numpy(reward), events
@@ -412,8 +444,12 @@ class Ctx:
 
         task, model, b = self.run["task"], self.run["model"], self.rb
         inputs = list(task._build_forward_inputs(b))
+        no_dec = self.run.get("no_decode")
+        if no_dec is None:
+            no_dec = supports_no_decode(model)
+            self.run["no_decode"] = no_dec
         with torch.no_grad():
-            out = model(*inputs)
+            out = model(*inputs, decode=False) if no_dec else model(*inputs)
         anchors = out["anchor_index"]
         a0, A = int(anchors[0, 0]), anchors.shape[1]
         assert bool((anchors == torch.arange(a0, a0 + A, device=anchors.device)).all()), "anchors are not dense"
@@ -430,7 +466,8 @@ class Ctx:
         like = model.forecast_likelihood_kwargs()
         cm = like.get("cell_mask")
         cells = step_valid[..., None] * (1.0 if cm is None else cm)
-        cells = cells.expand(*step_valid.shape, out["mu_base"].shape[-1])
+        out_ch = int(out["mu_base"].shape[-1]) if out.get("mu_base") is not None else int(model.decoder_out_channels)
+        cells = cells.expand(*step_valid.shape, out_ch)
         n = cells.sum((-2, -1))
         scored = float(cells.shape[-1] * cells.shape[-2] if cm is None else cm.sum())
         reward, events = self.detected
@@ -619,16 +656,175 @@ class Ctx:
                               logvar=lv_f, step_mask=step_valid, **self.E["like"])
         return s * step_valid[..., None]
 
+    def _decode_chunk_size(self, n_anchors: int) -> int:
+        """Maximum number of arm-draw slices decoded together in one ``model.decoder`` call."""
+        dev = self.run["device"]
+        # Keep decoder transient comfortably bounded so neither 12 GiB nor 48 GiB GPUs spill:
+        # ~10k anchors uses ~1.5 GiB fp32 transient in HorizonDecoderCore; 32k uses ~4.5 GiB.
+        budget = 10_000
+        if dev.type == "cuda" and torch.cuda.is_available():
+            gib = torch.cuda.get_device_properties(dev).total_memory / float(1024 ** 3)
+            if gib >= 32.0:
+                budget = 32_000
+            elif gib >= 16.0:
+                budget = 18_000
+            else:
+                budget = 9_000
+        else:
+            budget = 8_000
+        return max(1, budget // max(1, int(n_anchors)))
+
+    def _ensure_bases(self, ks):
+        """Ensure base-branch scores for every noise draw ``k`` in ``ks`` are cached (batched)."""
+        missing = [k for k in ks if ("base", k) not in self._memo]
+        if not missing:
+            return
+        E, model = self.E, self.run["model"]
+        B, A = self.B, E["A"]
+        std_p = torch.exp(0.5 * E["lv_p"])
+        pers = E["pers"]
+        chunk = self._decode_chunk_size(B * A)
+        with torch.no_grad():
+            for lo in range(0, len(missing), chunk):
+                sub = missing[lo:lo + chunk]
+                n_sub = len(sub)
+                z_cat = torch.cat(
+                    [E["mu_p"] if k is None else E["mu_p"] + E["eps"][k] * std_p for k in sub],
+                    dim=0,
+                )
+                p_cat = None if pers is None else pers.repeat(n_sub, *([1] * (pers.dim() - 1)))
+                mu_all, lv_all = model.decoder(z_cat, persistence=p_cat)
+                mu_parts = mu_all.split(B, dim=0)
+                lv_parts = (None,) * n_sub if lv_all is None else lv_all.split(B, dim=0)
+                for k, mu_f, lv_f in zip(sub, mu_parts, lv_parts):
+                    s = self._score(mu_f, lv_f, E["target"], E["step_valid"])
+                    self._memo[("base", k)] = (mu_f, lv_f, s) if self.run["irf"] else (None, None, s)
+
     def _base(self, k):
         """Base branch (prior latent) forecast and score for noise sample k (None = at the mean)."""
-        def build():
-            E = self.E
-            z = E["mu_p"] if k is None else E["mu_p"] + E["eps"][k] * torch.exp(0.5 * E["lv_p"])
-            with torch.no_grad():
-                mu_f, lv_f = self.run["model"].decoder(z, persistence=E["pers"])
-                s = self._score(mu_f, lv_f, E["target"], E["step_valid"])
-            return (mu_f, lv_f, s) if self.run["irf"] else (None, None, s)   # forecasts kept for mean shifts only
-        return self.memo(("base", k), build)
+        self._ensure_bases([k])
+        return self._memo[("base", k)]
+
+    def gain_many(self, Ps, sel=None, mean=False, need_cell=True):
+        r"""Compute :meth:`gain` for multiple posterior arms ``Ps`` using batched decoder passes.
+
+        Stacks arms and Monte Carlo draws into chunked ``model.decoder`` invocations while
+        computing the exact same per-anchor and (optionally) per-cell gains as calling :meth:`gain`
+        individually on each arm. When ``need_cell=False``, reduces each chunk immediately over
+        $(H, C)$ instead of holding $(B, A, H, C)$ tensors per arm (cutting peak VRAM by orders of
+        magnitude for multi-arm steps such as R11 Shapley and shifts).
+
+        Args:
+            Ps: Sequence of posterior dicts returned by :meth:`arm` or :attr:`matched`.
+            sel: Optional ``(B, A)`` boolean anchor subset to decode.
+            mean: If ``True``, decode at latent means instead of $K$ Monte Carlo draws.
+            need_cell: If ``True``, return ``(per_anchor_gain, per_cell_gain)`` tuples; if
+                ``False``, return ``(per_anchor_gain, None)`` tuples without allocating
+                $(B, A, H, C)$ cell buffers.
+
+        Returns:
+            List of ``(per_anchor_gain, per_cell_gain_or_None)`` tuples, one per arm in ``Ps``.
+        """
+        if not Ps:
+            return []
+        E, model = self.E, self.run["model"]
+        full = sel is None
+        b, a = (None, None) if full else sel.nonzero(as_tuple=True)
+        pick = (lambda x: x) if full else (lambda x: None if x is None else x[b, a][None])
+        tgt_p = pick(E["target"])
+        sv_p = pick(E["step_valid"])
+        pers_p = pick(E["pers"])
+        cells_p = None if need_cell else pick(E["cells"])
+        n_arms = len(Ps)
+        if not tgt_p.numel():
+            empty_g = torch.full((self.B, E["A"]), torch.nan, device=E["n"].device, dtype=E["target"].dtype)
+            if not need_cell:
+                return [(empty_g.clone(), None) for _ in range(n_arms)]
+            empty_c = torch.zeros_like(E["target"])
+            return [(empty_g.clone(), empty_c.clone()) for _ in range(n_arms)]
+
+        ks = [None] if mean else list(range(E["eps"].shape[0]))
+        self._ensure_bases(ks)
+        n_k = len(ks)
+        base_s = [pick(self._memo[("base", k)][2]) for k in ks]
+        base_mu = [pick(self._memo[("base", k)][0]) for k in ks] if self.run["irf"] else None
+        base_lv = [pick(self._memo[("base", k)][1]) for k in ks] if self.run["irf"] else None
+
+        if need_cell:
+            accs = [torch.zeros_like(tgt_p) for _ in range(n_arms)]
+        else:
+            g_accs = [
+                torch.zeros(tgt_p.shape[:2], device=tgt_p.device, dtype=tgt_p.dtype)
+                for _ in range(n_arms)
+            ]
+
+        dec_items = []
+        with torch.no_grad():
+            for idx, P in enumerate(Ps):
+                if P["mu"] is None:
+                    delta_p = pick(P.get("delta"))
+                    for ki in range(n_k):
+                        mu_f, lv_f = base_mu[ki], base_lv[ki]
+                        if delta_p is not None:
+                            mu_f = mu_f + delta_p
+                        diff_s = self._score(mu_f, lv_f, tgt_p, sv_p) - base_s[ki]
+                        if need_cell:
+                            accs[idx] += diff_s
+                        else:
+                            g_accs[idx] += (diff_s * cells_p).sum((-2, -1))
+                else:
+                    mu_p = pick(P["mu"])
+                    std_p = None if mean else torch.exp(0.5 * pick(P["lv"]))
+                    delta_p = pick(P.get("delta"))
+                    for ki, k in enumerate(ks):
+                        z = mu_p if k is None else mu_p + pick(E["eps"][k]) * std_p
+                        dec_items.append((idx, ki, z, delta_p))
+
+            if dec_items:
+                unit_b = int(tgt_p.shape[0])
+                unit_a = int(tgt_p.shape[1])
+                chunk = self._decode_chunk_size(unit_b * unit_a)
+                for lo in range(0, len(dec_items), chunk):
+                    sub = dec_items[lo:lo + chunk]
+                    n_sub = len(sub)
+                    z_cat = torch.cat([it[2] for it in sub], dim=0)
+                    p_cat = None if pers_p is None else pers_p.repeat(n_sub, *([1] * (pers_p.dim() - 1)))
+                    mu_all, lv_all = model.decoder(z_cat, persistence=p_cat)
+                    mu_parts = mu_all.split(unit_b, dim=0)
+                    lv_parts = (None,) * n_sub if lv_all is None else lv_all.split(unit_b, dim=0)
+                    for (idx, ki, _z, delta_p), mu_f, lv_f in zip(sub, mu_parts, lv_parts):
+                        if delta_p is not None:
+                            mu_f = mu_f + delta_p
+                        diff_s = self._score(mu_f, lv_f, tgt_p, sv_p) - base_s[ki]
+                        if need_cell:
+                            accs[idx] += diff_s
+                        else:
+                            g_accs[idx] += (diff_s * cells_p).sum((-2, -1))
+                    del z_cat, p_cat, mu_all, lv_all, mu_parts, lv_parts
+
+        results = []
+        if need_cell:
+            for acc in accs:
+                acc = acc / n_k
+                if not full:
+                    cell = torch.zeros_like(E["target"])
+                    cell[b, a] = acc[0]
+                    acc = cell
+                g = (acc * E["cells"]).sum((-2, -1)) / E["n"].clamp(min=1)
+                g = g.masked_fill(E["n"] == 0, torch.nan)
+                results.append(((g if full else g.masked_fill(~sel, torch.nan)), acc))
+        else:
+            for ga in g_accs:
+                ga = ga / n_k
+                if full:
+                    g_num = ga
+                else:
+                    g_num = torch.zeros((self.B, E["A"]), device=ga.device, dtype=ga.dtype)
+                    g_num[b, a] = ga[0]
+                g = g_num / E["n"].clamp(min=1)
+                g = g.masked_fill(E["n"] == 0, torch.nan)
+                results.append(((g if full else g.masked_fill(~sel, torch.nan)), None))
+        return results
 
     def gain(self, P, sel=None, mean=False):
         r"""Compute the expected log-score forecast gain of an arm per valid scored cell.
@@ -652,33 +848,7 @@ class Ctx:
             Tuple ``(per_anchor_gain, per_cell_gain)`` with shapes ``(B, A)`` (``NaN`` outside
             ``sel`` or where $N_t = 0$) and ``(B, A, H, C)``.
         """
-        E, model = self.E, self.run["model"]
-        full = sel is None
-        b, a = (None, None) if full else sel.nonzero(as_tuple=True)
-        pick = (lambda x: x) if full else (lambda x: None if x is None else x[b, a][None])
-        acc = torch.zeros_like(E["target"] if full else E["target"][b, a][None])
-        ks = [None] if mean else range(E["eps"].shape[0])
-        with torch.no_grad():
-            for k in ks if acc.numel() else []:
-                base = self._base(k)
-                if P["mu"] is None:
-                    mu_f, lv_f = pick(base[0]), pick(base[1])
-                else:
-                    z = pick(P["mu"])
-                    if k is not None:
-                        z = z + pick(E["eps"][k]) * torch.exp(0.5 * pick(P["lv"]))
-                    mu_f, lv_f = model.decoder(z, persistence=pick(E["pers"]))
-                if P.get("delta") is not None:
-                    mu_f = mu_f + pick(P["delta"])
-                acc += self._score(mu_f, lv_f, pick(E["target"]), pick(E["step_valid"])) - pick(base[2])
-        acc /= len(ks)
-        if not full:
-            cell = torch.zeros_like(E["target"])
-            cell[b, a] = acc[0]
-            acc = cell
-        g = (acc * E["cells"]).sum((-2, -1)) / E["n"].clamp(min=1)
-        g = g.masked_fill(E["n"] == 0, torch.nan)
-        return (g if full else g.masked_fill(~sel, torch.nan)), acc
+        return self.gain_many([P], sel=sel, mean=mean)[0]
 
     def gain_tau(self, cell):
         """Per-cell gains (B, A, H, C) -> mean over valid cells per horizon step (B, A, H) and per

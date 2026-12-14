@@ -34,6 +34,8 @@ def parse(argv=None):
     p.add_argument("--checkpoint", default=None)
     p.add_argument("--report-only", action="store_true",
                    help="rebuild lag_analysis.json, LAG_ANALYSIS.md, guid_table.csv and figures from <out>/steps/*.npz with no checkpoint")
+    p.add_argument("--no-report", action="store_true",
+                   help="stop after writing <out>/steps/*.npz and run_info.json so report.build can run asynchronously via --report-only")
     p.add_argument("--shards", nargs="+", help="shard files or globs; all of them are evaluated as one set; "
                    "default: the run's own test shards (dataset_config.vae_test_datasets of the resolved config)")
     p.add_argument("--stats", help="normalisation statistics the model was fitted with; "
@@ -146,10 +148,12 @@ def mean_query(run, ds, rows, ghalf, batch_size):
     got = []
     hook = model.lag_attn.W_q.register_forward_hook(lambda m, i, o: got.append(o))
     tot, cnt = None, np.zeros(2)
+    no_dec = core.supports_no_decode(model)
     for k, (b, _, _) in enumerate(loader):
         b = task.transfer_batch_to_device(b, run["device"], 0)
         with torch.no_grad():
-            out = model(*task._build_forward_inputs(b))
+            f_in = task._build_forward_inputs(b)
+            out = model(*f_in, decode=False) if no_dec else model(*f_in)
         q = got.pop()[:, out["anchor_index"][0]].mean(1)                    # (B, M * d)
         half = ghalf[pick[k * batch_size:k * batch_size + len(q)]]
         tot = torch.zeros(2, q.shape[1], device=q.device) if tot is None else tot
@@ -165,12 +169,13 @@ def kl_quantiles(run, ds, rows, batch_size, num_workers):
     """Pooled decile edges (11 values) of per-anchor total KL across all evaluated anchors with >= 1 key."""
     task, model, device = run["task"], run["model"], run["device"]
     loader = core.make_loader(ds, rows, rows, rows, batch_size, num_workers, donors=False)
+    no_dec = core.supports_no_decode(model)
     chunks = []
     for b, _, _ in loader:
         b = task.transfer_batch_to_device(b, device, 0)
         inputs = list(task._build_forward_inputs(b))
         with torch.no_grad():
-            out = model(*inputs)
+            out = model(*inputs, decode=False) if no_dec else model(*inputs)
         anchors = out["anchor_index"]
         a0, A = int(anchors[0, 0]), anchors.shape[1]
         sl = slice(a0, a0 + A)
@@ -327,16 +332,29 @@ def main(argv=None):
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
         t0 = time.time()
+        use_cuda_events = device.type == "cuda"
         for k, batches in enumerate(loader, k0 + 1):
             n = len(batches[0].epoch)
             ctx = core.Ctx(run, batches, np.arange(done, done + n))
-            for s in pending:
-                t = time.perf_counter()
-                STEPS[s](ctx, accs[s])
-                if device.type == "cuda":
-                    torch.cuda.synchronize(device)
-                secs[s] += time.perf_counter() - t
+            if use_cuda_events:
+                ev_list = []
+                for s in pending:
+                    ev0 = torch.cuda.Event(enable_timing=True)
+                    ev1 = torch.cuda.Event(enable_timing=True)
+                    ev0.record()
+                    STEPS[s](ctx, accs[s])
+                    ev1.record()
+                    ev_list.append((s, ev0, ev1))
+                torch.cuda.synchronize(device)
+                for s, ev0, ev1 in ev_list:
+                    secs[s] += ev0.elapsed_time(ev1) * 1e-3
+            else:
+                for s in pending:
+                    t = time.perf_counter()
+                    STEPS[s](ctx, accs[s])
+                    secs[s] += time.perf_counter() - t
             done += n
+            del ctx
             if k % args.save_every == 0 or k == total:
                 el = time.time() - t0
                 if k < total:
@@ -398,6 +416,9 @@ def main(argv=None):
     if pending or "ended" not in info:
         info["ended"] = time.strftime("%Y-%m-%d %H:%M:%S")
     info_path.write_text(json.dumps(info, indent=1, default=str))
+    if args.no_report:
+        print(f"steps written to {out / 'steps'} (--no-report; run --report-only to build report and figures)")
+        return 0
     rows_out = report.build(out, info)
     print(f"{len(rows_out)} statistics written to {out}")
     print(f"data without figures copied to {pack_for_sending(out)}")

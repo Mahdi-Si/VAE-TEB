@@ -442,19 +442,35 @@ def cache_target_states(
     t_valid = int(model.geometry.t_valid)
     anchor_phase, anchor_stride = DENSE_ANCHOR_GEOMETRY
 
+    import inspect
+    import os
+
     dataset = loader.dataset
     n_total = int(len(dataset))
     drawn = subsample_indices(n_total, cap, int(seed))
     order = list(range(n_total)) if drawn is None else [int(value) for value in drawn.tolist()]
 
+    raw_ds = dataset.dataset if isinstance(dataset, Subset) else dataset
+    is_hdf5_ds = hasattr(raw_ds, "index_map") and hasattr(raw_ds, "paths")
+    device = next(model.parameters()).device
+    use_workers = (
+        min(4, max(1, (os.cpu_count() or 2) // 2))
+        if device.type == "cuda" and is_hdf5_ds and len(order) >= 256
+        else 0
+    )
     pages = DataLoader(
         Subset(dataset, order),
         batch_size=int(loader.batch_size or 1),
         shuffle=False,
         sampler=None,
-        num_workers=0,
+        num_workers=use_workers,
+        persistent_workers=False,
+        multiprocessing_context="spawn" if use_workers else None,
+        prefetch_factor=2 if use_workers else None,
+        pin_memory=device.type == "cuda",
         collate_fn=loader.collate_fn,
     )
+    supports_no_decode = "decode" in inspect.signature(model.forward).parameters
 
     states: List[torch.Tensor] = []
     features: List[torch.Tensor] = []
@@ -466,9 +482,11 @@ def cache_target_states(
     for batch in pages:
         moved = task.transfer_batch_to_device(batch, task.device, dataloader_idx=0)
         y_st, y_ph, u_stream, target_features, weight = model_inputs(task, moved)
+        extra_kw = {"decode": False} if supports_no_decode else {}
         outputs = model(
             y_st, y_ph, u_stream, anchor_phase=anchor_phase, anchor_stride=anchor_stride,
             **forward_kwargs(task, moved, u_stream),
+            **extra_kw,
         )
         batch_size = int(y_st.shape[0])
         # Detached and on CPU: the probe reads a tensor with no graph behind it, so no optimizer
@@ -1057,6 +1075,33 @@ def activation_elements_per_segment(model: Any, *, width_multiplier: int = 1) ->
     )
 
 
+def activation_ceiling_for_device(device: torch.device) -> int:
+    r"""Return an activation-element ceiling scaled to the available GPU VRAM.
+
+    On CPU or GPUs with under $12\,\mathrm{GiB}$ of VRAM, keeps
+    :data:`MAX_FIT_ACTIVATION_ELEMENTS` ($4 \times 10^6$, ~1 GiB peak). On larger GPUs (such as
+    $24\text{--}48\,\mathrm{GiB}$ cards), scales proportionally so that the oracle probe fits at
+    :data:`DEFAULT_FIT_BATCH_SIZE` ($16$, ~3.8 GiB peak) instead of clamping to $B = 1$ and
+    multiplying optimizer step counts by $16\times$.
+
+    Args:
+        device: Torch device on which the oracle probe will train.
+
+    Returns:
+        Maximum activation elements allowed per fit step.
+    """
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return MAX_FIT_ACTIVATION_ELEMENTS
+    total_gib = torch.cuda.get_device_properties(device).total_memory / float(1024 ** 3)
+    if total_gib < 12.0:
+        return MAX_FIT_ACTIVATION_ELEMENTS
+    # Scale at $1\times$ per $4\,\mathrm{GiB}$ of total VRAM, leaving ample headroom for cached
+    # tensors and allocator fragmentation (e.g. $48\,\mathrm{GiB} \to 4.8 \times 10^7$ elements,
+    # unlocking $B = 16$ at $2.09 \times 10^6$ elements/segment).
+    scale = max(1, int(total_gib // 4.0))
+    return MAX_FIT_ACTIVATION_ELEMENTS * scale
+
+
 def resolve_budget(
     n_fit_segments: int,
     *,
@@ -1065,6 +1110,7 @@ def resolve_budget(
     steps: Optional[int] = None,
     curve_points: Optional[int] = None,
     activation_per_segment: Optional[int] = None,
+    activation_ceiling: int = MAX_FIT_ACTIVATION_ELEMENTS,
 ) -> Dict[str, Any]:
     """Turn the population size into the step count, the batch and the evaluation interval.
 
@@ -1095,8 +1141,9 @@ def resolve_budget(
         ),
     )
     resolved_batch, source = population_batch, "population"
+    ceiling_elements = int(activation_ceiling)
     if activation_per_segment:
-        affordable = max(1, MAX_FIT_ACTIVATION_ELEMENTS // int(activation_per_segment))
+        affordable = max(1, ceiling_elements // int(activation_per_segment))
         if affordable < resolved_batch:
             resolved_batch, source = affordable, "activation ceiling"
 
@@ -1117,7 +1164,7 @@ def resolve_budget(
         "epochs": resolved_epochs,
         "batch_size_source": source,
         "activation_elements": int(resolved_batch * int(activation_per_segment or 0)),
-        "activation_ceiling": MAX_FIT_ACTIVATION_ELEMENTS,
+        "activation_ceiling": ceiling_elements,
     }
 
 
@@ -1209,6 +1256,7 @@ def run_oracle(
             model,
             width_multiplier=CAPACITY_WIDTH_MULTIPLIER if capacity_check else 1,
         ),
+        activation_ceiling=activation_ceiling_for_device(device),
     )
     # Only the four ``fit_probe`` takes. The rest of the budget -- the passes the step count was
     # derived from, and which of the two bounds set the batch -- is for the reader of the summary.

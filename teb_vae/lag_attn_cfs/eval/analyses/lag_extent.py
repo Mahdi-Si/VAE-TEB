@@ -60,6 +60,8 @@ without them; ``caps.lag_extent`` bounds the segments (a seeded draw inside
 """
 from __future__ import annotations
 
+import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -275,6 +277,60 @@ def _per_tau(model: Any, mu_latent: torch.Tensor, anchors: torch.Tensor, target:
     )
 
 
+def _per_tau_batched(
+    model: Any,
+    mu_latents: Sequence[torch.Tensor],
+    anchors: torch.Tensor,
+    target: torch.Tensor,
+    mask: torch.Tensor,
+    persistence: Optional[torch.Tensor],
+    likelihood: str,
+    *,
+    chunk_arms: int = 8,
+) -> List[torch.Tensor]:
+    r"""Decode and score multiple latent-mean arms in chunked batched ``model.decoder`` calls.
+
+    Args:
+        model: Loaded forecasting model exposing ``decoder``.
+        mu_latents: Sequence of $K$ dense latent-mean tensors, each ``(B, T, d_z)``.
+        anchors: Decoded anchor indices ``(B, A)``.
+        target: Gathered forecast target ``(B, A, H, C_keep)``.
+        mask: Forecast validity mask ``(B, A, H)``.
+        persistence: Optional persistence tensor ``(B, A, ...)``.
+        likelihood: Forecast likelihood name (e.g. ``'gaussian_nll'``).
+        chunk_arms: Maximum number of arms decoded together per batched decoder call.
+
+    Returns:
+        List of $K$ tensors of shape ``(B, A, H)`` matching :func:`_per_tau`.
+    """
+    if not mu_latents:
+        return []
+    B = int(anchors.shape[0])
+    density = forecast_likelihood_terms(model)
+    gathered = [_gather(mu_l, anchors) for mu_l in mu_latents]
+    out: List[torch.Tensor] = []
+    step = max(1, int(chunk_arms))
+    for lo in range(0, len(gathered), step):
+        sub = gathered[lo:lo + step]
+        k = len(sub)
+        z_cat = torch.cat(sub, dim=0)
+        p_cat = (
+            None
+            if persistence is None
+            else persistence.repeat(k, *([1] * (persistence.dim() - 1)))
+        )
+        mu_all, lv_all = model.decoder(z_cat, persistence=p_cat)
+        mu_chunks = mu_all.split(B, dim=0)
+        lv_chunks = (None,) * k if lv_all is None else lv_all.split(B, dim=0)
+        for mu_i, lv_i in zip(mu_chunks, lv_chunks):
+            out.append(
+                masked_raw_block_per_horizon_step(
+                    mu_i, target, mask, likelihood=likelihood, logvar=lv_i, **density
+                )
+            )
+    return out
+
+
 @torch.no_grad()
 def collect_batch(task: Any, batch: Any, *, grid: np.ndarray, raw_scales: Dict[str, Tuple[float, float]]) -> Dict[str, Any]:
     """Run one batch: the matched forward, every truncation arm, the contraction arm and the events."""
@@ -292,52 +348,63 @@ def collect_batch(task: Any, batch: Any, *, grid: np.ndarray, raw_scales: Dict[s
     L = int(outputs["attn_weights"].shape[-1])
     device = anchors.device
 
-    base = _per_tau(model, outputs["mu_prior"], anchors, target, mask, persistence, likelihood)
-    full = _per_tau(model, outputs["mu_post"], anchors, target, mask, persistence, likelihood)
     removed0 = outputs.get("source_key_removed")
     if removed0 is None:
         removed0 = torch.zeros(B, T, L, dtype=torch.bool, device=device)
 
-    def arm(extra: torch.Tensor) -> torch.Tensor:
-        """Gain per (B, A, H) with the extra keys removed at every step."""
+    def pose_arm(extra: torch.Tensor) -> torch.Tensor:
+        """Posterior mean ``(B, T, d_z)`` with the extra keys removed at every step."""
         _, mu_q, _, _ = _attend_and_pose(model, outputs, outputs["source_state"], removed=removed0 | extra)
-        return base - _per_tau(model, mu_q, anchors, target, mask, persistence, likelihood)
+        return mu_q
 
     lags = torch.arange(L, device=device)
     expand = lambda keep: (~keep)[None, None].expand(B, T, L)  # noqa: E731
-    gains = {"none": arm(expand(torch.zeros(L, dtype=torch.bool, device=device)))}
-    gains["near"] = torch.stack([arm(expand(lags <= int(k))) for k in grid], -1)
-    gains["far"] = torch.stack([arm(expand(lags >= int(k))) for k in grid], -1)
+    mu_none = pose_arm(expand(torch.zeros(L, dtype=torch.bool, device=device)))
+    mu_near = [pose_arm(expand(lags <= int(k))) for k in grid]
+    mu_far = [pose_arm(expand(lags >= int(k))) for k in grid]
 
-    # -- events on the raw traces ------------------------------------------------------------
+    # -- events on the raw traces (parallel across batch items; scipy releases the GIL) -------
     decimation = int(model.geometry.decimation)
     anchors_np = anchors.cpu().numpy()
     up = batch_field(batch, "up")
     fhr = batch_field(batch, "fhr")
     up_valid = batch_field(batch, "up_valid")
     w_np = batch_field(batch, "weight").detach().cpu().double().numpy().reshape(B, -1)
+    up_np = up.detach().cpu().double().numpy().reshape(B, -1) if isinstance(up, torch.Tensor) else None
+    uv_np = up_valid.detach().cpu().numpy().reshape(B, -1).astype(bool) if isinstance(up_valid, torch.Tensor) else None
+    fhr_np = fhr.detach().cpu().numpy() if isinstance(fhr, torch.Tensor) else None
     ctr = {key: np.full(anchors_np.shape, np.nan if key == "age_s" else -1, dtype=np.float64)
            for key in ("age_s", "lo", "hi")}
-    peaks, nadirs = [], []
-    for i in range(B):
-        if not isinstance(up, torch.Tensor):
-            peaks.append(np.empty(0)), nadirs.append(np.empty(0))
-            continue
-        up_i = up[i].detach().cpu().double().numpy().reshape(-1)
+    peaks, nadirs = [None] * B, [None] * B
+
+    def _detect_row(i: int):
+        if up_np is None:
+            return None, np.empty(0), np.empty(0)
+        up_i = up_np[i]
         valid = events.raw_validity(w_np[i], decimation=decimation, raw_len=up_i.size)
-        if isinstance(up_valid, torch.Tensor):
-            valid = valid & up_valid[i].detach().cpu().numpy().reshape(-1)[: up_i.size].astype(bool)
+        if uv_np is not None:
+            valid = valid & uv_np[i, : up_i.size]
         found = events.detect_contractions(up_i, valid=valid)
         geo = contraction_lags(found["onset_raw"], found["end_raw"], anchors_np[i], decimation)
-        for key in ctr:
-            ctr[key][i] = geo[key]
-        peaks.append(np.asarray(found["peak_raw"], dtype=np.float64))
-        if isinstance(fhr, torch.Tensor):
-            bpm, _ = traces.physical_raw(fhr[i].detach().cpu().numpy(), "fhr", raw_scales, valid)
+        pk = np.asarray(found["peak_raw"], dtype=np.float64)
+        if fhr_np is not None:
+            bpm, _ = traces.physical_raw(fhr_np[i], "fhr", raw_scales, valid)
             ok = np.isfinite(bpm)
-            nadirs.append(np.asarray(events.detect_decelerations(np.nan_to_num(bpm), valid=ok)["nadir_raw"], dtype=np.float64))
+            nd = np.asarray(events.detect_decelerations(np.nan_to_num(bpm), valid=ok)["nadir_raw"], dtype=np.float64)
         else:
-            nadirs.append(np.empty(0))
+            nd = np.empty(0)
+        return geo, pk, nd
+
+    if B >= 4 and up_np is not None:
+        with ThreadPoolExecutor(max_workers=min(8, max(2, os.cpu_count() or 2))) as pool:
+            detected_rows = list(pool.map(_detect_row, range(B)))
+    else:
+        detected_rows = [_detect_row(i) for i in range(B)]
+    for i, (geo, pk, nd) in enumerate(detected_rows):
+        if geo is not None:
+            for key in ctr:
+                ctr[key][i] = geo[key]
+        peaks[i], nadirs[i] = pk, nd
 
     # The contraction-knockout arm: per anchor, the keys covering its most recent contraction.
     lo = torch.as_tensor(ctr["lo"], device=device)
@@ -346,7 +413,22 @@ def collect_batch(task: Any, batch: Any, *, grid: np.ndarray, raw_scales: Dict[s
     body = (lags[None, None] >= lo[..., None]) & (lags[None, None] <= hi[..., None]) & in_window[..., None]
     extra = torch.zeros(B, T, L, dtype=torch.bool, device=device)
     extra.scatter_(1, anchors.long()[..., None].expand(-1, -1, L), body)
-    gains["contraction"] = arm(extra)
+    mu_ctr = pose_arm(extra)
+
+    # Decode base, full, none, near[:], far[:], and contraction in chunked batched decoder calls.
+    n_grid = len(grid)
+    chunk_arms = 8 if B <= 32 else max(2, 256 // max(B, 1))
+    all_mus = [outputs["mu_prior"], outputs["mu_post"], mu_none, *mu_near, *mu_far, mu_ctr]
+    all_scores = _per_tau_batched(
+        model, all_mus, anchors, target, mask, persistence, likelihood, chunk_arms=chunk_arms
+    )
+    base, full = all_scores[0], all_scores[1]
+    gains = {
+        "none": base - all_scores[2],
+        "near": torch.stack([base - s for s in all_scores[3:3 + n_grid]], -1),
+        "far": torch.stack([base - s for s in all_scores[3 + n_grid:3 + 2 * n_grid]], -1),
+        "contraction": base - all_scores[3 + 2 * n_grid],
+    }
 
     attn = _gather(outputs["attn_weights"], anchors)
     return {

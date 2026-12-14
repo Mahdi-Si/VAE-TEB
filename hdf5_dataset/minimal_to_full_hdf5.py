@@ -93,22 +93,42 @@ class MinimalAdaptor:
     index: Dict[str, Tuple[str, np.ndarray]] = {}
     #: Serve ``up_pre``/``fhr_pre`` (the signal-quality build) instead of ``up``/``fhr``.
     prefill: bool = False
+    #: Process-local cache of open read-only HDF5 handles keyed by file path.
+    _open_files: Dict[str, Any] = {}
 
     def __init__(self, **_: Any) -> None:
         self.mimo = self
         self._prepared: Any = None
 
+    @classmethod
+    def _get_handle(cls, path: str) -> Any:
+        handle = cls._open_files.get(path)
+        if handle is None or not getattr(handle, "id", None) or not handle.id.valid:
+            handle = h5py.File(path, "r")
+            cls._open_files[path] = handle
+        return handle
+
+    @classmethod
+    def close_handles(cls) -> None:
+        """Close any cached read-only HDF5 file handles."""
+        for handle in list(cls._open_files.values()):
+            try:
+                handle.close()
+            except Exception:  # noqa: BLE001
+                pass
+        cls._open_files.clear()
+
     def read_single_input(self, record: str, **_: Any) -> None:
         path, rows = self.index[bfd._stem(record)]
-        with h5py.File(path, "r") as f:
-            # One contiguous read, then the rows: a GUID's rows lie in one block of the file.
-            read = lambda k: f[k][rows[0]:rows[-1] + 1][rows - rows[0]]  # noqa: E731
-            suffix = "_pre" if self.prefill else ""
-            self._prepared = types.SimpleNamespace(
-                block_input=np.stack([read("up" + suffix), read("fhr" + suffix)], axis=-1),
-                domain_start=[float(x) for x in read("epoch")],
-                sample_weights=read("weight"),
-            )
+        f = self._get_handle(path)
+        # One contiguous read, then the rows: a GUID's rows lie in one block of the file.
+        read = lambda k: f[k][rows[0]:rows[-1] + 1][rows - rows[0]]  # noqa: E731
+        suffix = "_pre" if self.prefill else ""
+        self._prepared = types.SimpleNamespace(
+            block_input=np.stack([read("up" + suffix), read("fhr" + suffix)], axis=-1),
+            domain_start=[float(x) for x in read("epoch")],
+            sample_weights=read("weight"),
+        )
 
     def prepare_data(self, **_: Any) -> Tuple[Any, None]:
         return self._prepared, None
@@ -131,14 +151,14 @@ def stored_fhr_repaired(record_path: str, domain_start: np.ndarray, fhr_pre: np.
     the mask and the match rate are the ones a build from the ``.mat`` file computes.
     """
     path, rows = MinimalAdaptor.index[bfd._stem(record_path)]
-    with h5py.File(path, "r") as f:
-        epoch = f["epoch"][rows[0]:rows[-1] + 1][rows - rows[0]]
-        pos = {float(e): i for i, e in enumerate(epoch)}
-        sel = rows[[pos[float(t)] for t in domain_start]]
-        if not f["fhr_repair_exact"][sel].all():
-            return None, {"raw_fhr": "no exact repair mask stored"}
-        mask = f["fhr_repaired"][sel[0]:sel[-1] + 1][sel - sel[0]].astype(bool)
-        return mask, {"raw_match": float(f["fhr_raw_match"][sel[0]])}
+    f = MinimalAdaptor._get_handle(path)
+    epoch = f["epoch"][rows[0]:rows[-1] + 1][rows - rows[0]]
+    pos = {float(e): i for i, e in enumerate(epoch)}
+    sel = rows[[pos[float(t)] for t in domain_start]]
+    if not f["fhr_repair_exact"][sel].all():
+        return None, {"raw_fhr": "no exact repair mask stored"}
+    mask = f["fhr_repaired"][sel[0]:sel[-1] + 1][sel - sel[0]].astype(bool)
+    return mask, {"raw_match": float(f["fhr_raw_match"][sel[0]])}
 
 
 def _load_pipeline() -> Any:

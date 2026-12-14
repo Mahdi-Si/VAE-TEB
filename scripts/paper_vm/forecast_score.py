@@ -28,20 +28,60 @@ def kept_truth(model, target_features):
 
 
 @torch.no_grad()
+def _gpu_scored_target(
+    model, target_features: torch.Tensor, anchors: torch.Tensor, dtype: torch.dtype
+):
+    r"""Gather the $(B, A, H, C_{\mathrm{keep}})$ scored-clock target purely on GPU.
+
+    Matches :func:`kept_truth` followed by ``stream[:, idx]`` without transferring
+    ``target_features`` through NumPy on the host.
+
+    Args:
+        model: Forecasting model carrying ``target_gate``, ``target_forecast_shift``, and
+            ``geometry.horizon``.
+        target_features: Declared target feature stream $(B, T, c_y)$ on device.
+        anchors: 1-D anchor step indices $(A,)$ on device.
+        dtype: Target floating dtype (matching ``outs["mu_full"].dtype``).
+
+    Returns:
+        Tuple ``(target, ok_len)`` where ``target`` has shape $(B, A, H, C_{\mathrm{keep}})$ and
+        ``ok_len`` is a $(A,)$ boolean mask indicating in-bounds horizon windows.
+    """
+    dev = anchors.device
+    stream = target_features.to(device=dev, dtype=dtype)
+    gate = getattr(model, "target_gate", None)
+    if gate is not None:
+        stream = stream.index_select(-1, gate.keep_index.to(device=dev, dtype=torch.long))
+    H = int(model.geometry.horizon)
+    T = int(stream.shape[1])
+    idx = anchors[:, None] + 1 + torch.arange(H, device=dev)[None]          # (A, H)
+    ok_len = idx[:, -1] < T
+    shift = getattr(model, "target_forecast_shift", None)
+    if shift is None or len(shift) == 0:
+        return stream[:, idx.clamp_max(T - 1)], ok_len
+    shift_t = torch.as_tensor(shift, device=dev, dtype=torch.long)          # (C,)
+    shifted = idx[..., None] + shift_t[None, None, :]                       # (A, H, C)
+    in_bounds = (shifted >= 0) & (shifted < T)
+    clamped = shifted.clamp(0, T - 1)
+    # Gather per-channel shifted indices along time axis $T$.
+    B, _, C = stream.shape
+    c_idx = torch.arange(C, device=dev)[None, None, :].expand_as(clamped)
+    target = stream[:, clamped, c_idx]                                      # (B, A, H, C)
+    if not bool(in_bounds.all()):
+        target = torch.where(in_bounds[None], target, torch.full_like(target, float("nan")))
+    return target, ok_len
+
+
+@torch.no_grad()
 def scores(model, outs, weight, target_features, likelihood):
     """Dict of (B, A) arrays: nll_base, nll_full, pred_gap (NaN where the dashboard gives NaN)."""
-    truth, _ = kept_truth(model, target_features)
     anchors = outs["anchor_index"][0].long()
     valid = outs["anchor_valid"].bool()                               # (B, A)
     mask, _cov, _sup = anchor_support(model, weight, outs)            # (B, A, H)
     contributing = contributing_anchors(mask) > 0.0                   # (B, A)
     terms = forecast_likelihood_terms(model)
-    H = int(model.geometry.horizon)
     dt = outs["mu_full"].dtype
-    stream = torch.as_tensor(truth, dtype=dt, device=anchors.device)  # (B, T, C)
-    idx = anchors[:, None] + 1 + torch.arange(H, device=anchors.device)[None]   # (A, H)
-    ok_len = (idx[:, -1] < stream.shape[1])
-    target = stream[:, idx.clamp_max(stream.shape[1] - 1)]           # (B, A, H, C)
+    target, ok_len = _gpu_scored_target(model, target_features, anchors, dt)
     use = valid & contributing & ok_len[None] & mask.any(-1).bool()
     res = {}
     for branch in ("base", "full"):

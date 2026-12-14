@@ -86,7 +86,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
@@ -581,6 +583,14 @@ class Collector:
         self._sample_index = 0
         self._n_batches = 0
         self._started = time.perf_counter()
+        self._event_pool: Optional[ThreadPoolExecutor] = None
+
+    def _get_event_pool(self) -> ThreadPoolExecutor:
+        """Return a lazily-created thread pool for per-sample contraction detection."""
+        if self._event_pool is None:
+            n_threads = min(8, max(2, os.cpu_count() or 2))
+            self._event_pool = ThreadPoolExecutor(max_workers=n_threads)
+        return self._event_pool
 
     # -- the sink -----------------------------------------------------------------
     def observe(self, batch: Any, readout: Any) -> None:
@@ -815,7 +825,8 @@ class Collector:
         # decimated at sample $D \cdot t$ and reads only samples $\le D \cdot t$, so a contraction
         # at or before $D \cdot t$ is one the anchor could have read.
         endpoints = decimation * anchor_index.astype(np.float64)
-        for index in range(batch_size):
+
+        def _detect_one(index: int) -> Optional[np.ndarray]:
             valid = (
                 None if weights is None
                 else events.raw_validity(weights[index], decimation=decimation, raw_len=raw_len)
@@ -824,11 +835,21 @@ class Collector:
                 valid = ua_valid[index] if valid is None else (valid & ua_valid[index])
             onsets = np.sort(events.detect_contractions(up_np[index], valid=valid)["onset_raw"])
             if onsets.size == 0:
-                continue
+                return None
             # The most recent onset at or before each endpoint; -1 marks an anchor with none.
             previous = np.searchsorted(onsets, endpoints[index], side="right") - 1
             recent = np.where(previous >= 0, onsets[np.clip(previous, 0, None)], np.nan)
-            ages[index] = (endpoints[index] - recent) / events.FS_RAW
+            return (endpoints[index] - recent) / events.FS_RAW
+
+        if batch_size >= 4:
+            for index, row_ages in enumerate(self._get_event_pool().map(_detect_one, range(batch_size))):
+                if row_ages is not None:
+                    ages[index] = row_ages
+        else:
+            for index in range(batch_size):
+                row_ages = _detect_one(index)
+                if row_ages is not None:
+                    ages[index] = row_ages
         return ages
 
     # -- heavy arrays --------------------------------------------------------------
@@ -889,6 +910,9 @@ class Collector:
         Returns:
             The collection, without the ``results`` the pass's caller assembles separately.
         """
+        if self._event_pool is not None:
+            self._event_pool.shutdown(wait=False)
+            self._event_pool = None
         per_sample = pd.DataFrame(self._rows)
         if not per_sample.empty:
             # Counted over every segment the recording contributed, scored or not: it is the
