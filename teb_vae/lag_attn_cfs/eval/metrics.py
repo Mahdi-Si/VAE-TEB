@@ -514,22 +514,46 @@ def forecast_likelihood_terms(model: Any) -> Dict[str, Any]:
 def student_t_cdf(standardised: torch.Tensor, student_nu: float) -> torch.Tensor:
     r"""The CDF $F_\nu(z)$ of the standard Student-$t$ density, elementwise.
 
-    Torch has no regularised incomplete beta function, so the values go through
-    ``scipy.special.stdtr`` on the host in float64 and come back in the input's dtype and device.
-    The evaluation calls this once per batch and only under ``student_nu``, so the copy costs
-    little, and the Gaussian path does not call it at all.
+    For even integer degrees of freedom $\nu = 2m$ ($m \ge 1$), evaluates the exact closed-form
+    algebraic identity directly on ``standardised.device`` in PyTorch without a host roundtrip:
+
+    $$F_{2m}(z) = \frac{1}{2} + \frac{z}{2\sqrt{2m + z^2}}
+      \sum_{k=0}^{m-1} \frac{(2k - 1)!!}{(2k)!!} \left(1 + \frac{z^2}{2m}\right)^{-k}.$$
+
+    For other values of $\nu$, falls back to ``scipy.special.stdtr`` on the host in float64 and
+    returns to the input's dtype and device.
 
     Args:
         standardised: $z = \varepsilon / \sigma$.
-        student_nu: $\nu$.
+        student_nu: Degrees of freedom $\nu > 0$.
 
     Returns:
-        $F_\nu(z)$, the shape, dtype and device of ``standardised``.
+        $F_\nu(z)$, with the shape, dtype and device of ``standardised``.
     """
+    nu = float(student_nu)
+    nu_int = int(round(nu))
+    if nu_int >= 2 and nu_int % 2 == 0 and abs(nu - nu_int) < 1e-12:
+        m = nu_int // 2
+        z = standardised
+        # Guard against fp32 overflow when $|z|$ is extreme while keeping finite values exact.
+        z_safe = z.clamp(-1e10, 1e10)
+        z2 = z_safe * z_safe
+        inv = torch.reciprocal(1.0 + z2 / nu)
+        acc = torch.ones_like(z_safe)
+        term = torch.ones_like(z_safe)
+        for k in range(1, m):
+            term = term * ((2 * k - 1) / (2 * k)) * inv
+            acc = acc + term
+        ratio = z_safe * torch.rsqrt(nu + z2)
+        cdf = 0.5 + 0.5 * ratio * acc
+        cdf = torch.where(torch.isposinf(z), torch.ones_like(cdf), cdf)
+        cdf = torch.where(torch.isneginf(z), torch.zeros_like(cdf), cdf)
+        return cdf.clamp(0.0, 1.0)
+
     from scipy import special
 
     values = special.stdtr(
-        float(student_nu), standardised.detach().to("cpu", torch.float64).numpy()
+        nu, standardised.detach().to("cpu", torch.float64).numpy()
     )
     return torch.as_tensor(values, dtype=standardised.dtype, device=standardised.device)
 
@@ -555,7 +579,12 @@ def student_t_pdf(standardised: torch.Tensor, student_nu: float) -> torch.Tensor
     )
 
 
-def student_t_crps(standardised: torch.Tensor, student_nu: float) -> torch.Tensor:
+def student_t_crps(
+    standardised: torch.Tensor,
+    student_nu: float,
+    *,
+    cdf: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
     r"""The CRPS of the standard Student-$t$ forecast at $z$, in units of the scale.
 
     $$\mathrm{CRPS}(F_\nu, z) = z\,(2F_\nu(z) - 1) + 2 f_\nu(z)\,\frac{\nu + z^2}{\nu - 1}
@@ -569,6 +598,7 @@ def student_t_crps(standardised: torch.Tensor, student_nu: float) -> torch.Tenso
     Args:
         standardised: $z$.
         student_nu: $\nu > 1$.
+        cdf: Optional precomputed $F_\nu(z)$ tensor to avoid redundant CDF evaluation.
 
     Returns:
         The CRPS in scale units, the shape of ``standardised``.
@@ -582,10 +612,10 @@ def student_t_crps(standardised: torch.Tensor, student_nu: float) -> torch.Tenso
         2.0 * math.sqrt(nu) / (nu - 1.0)
         * math.exp(_log_beta(0.5, nu - 0.5) - 2.0 * _log_beta(0.5, 0.5 * nu))
     )
-    cdf = student_t_cdf(standardised, nu)
+    cdf_values = student_t_cdf(standardised, nu) if cdf is None else cdf
     pdf = student_t_pdf(standardised, nu)
     return (
-        standardised * (2.0 * cdf - 1.0)
+        standardised * (2.0 * cdf_values - 1.0)
         + 2.0 * pdf * (nu + standardised**2) / (nu - 1.0)
         - constant
     )
@@ -892,14 +922,32 @@ def mc_predictive_block(
         raise ValueError(f"num_samples must be >= 1, got {num_samples}")
 
     reference_mu = next(iter(branches.values()))[0]
+    batch_size = int(reference_mu.shape[0])
+    branch_names = list(branches.keys())
+    n_branches = len(branch_names)
     # Built once, outside both loops: it is a view-expanding index and identical for every branch
     # and every draw, and rebuilding it per draw would be the only per-draw allocation here that
     # carries no information.
     gather_index = anchors.to(torch.long)[:, :, None].expand(-1, -1, reference_mu.shape[-1])
+    # Pre-gather each branch's $(\mu, \sigma)$ at the decoded anchors once before the MC loop so
+    # all branches can be decoded together in one batched ``model.decoder`` invocation per draw $k$
+    # while drawing the exact same per-draw $\epsilon$ tensor in the exact same RNG order.
+    gathered_mu = torch.cat(
+        [branches[name][0].gather(1, gather_index) for name in branch_names], dim=0
+    )
+    gathered_std = torch.cat(
+        [torch.exp(0.5 * branches[name][1]).gather(1, gather_index) for name in branch_names],
+        dim=0,
+    )
+    tiled_persistence = (
+        None
+        if persistence is None
+        else persistence.repeat(n_branches, *([1] * (persistence.dim() - 1)))
+    )
     # The model's own density: each draw's block is the joint NLL over the scored cells, so the
     # log-mean-exp below marginalises the likelihood the objective trained, not a factorised one.
     density = forecast_likelihood_terms(model)
-    draws: Dict[str, List[torch.Tensor]] = {name: [] for name in branches}
+    draws: Dict[str, List[torch.Tensor]] = {name: [] for name in branch_names}
     contributing: Optional[torch.Tensor] = None
 
     for _ in range(int(num_samples)):
@@ -912,15 +960,21 @@ def mc_predictive_block(
             if generator is None
             else torch.empty_like(reference_mu).normal_(generator=generator)
         )
-        for name, (mu, logvar) in branches.items():
-            latent = mu + epsilon * torch.exp(0.5 * logvar)
-            # The same persistence tensor for every branch and every draw, as the matched forward
-            # decoded with: it is target-only, so it is a property of the anchor rather than of the
-            # latent, and a branch decoded without it would differ from the others by the residual
-            # instead of by its own latent.
-            forecast_mu, forecast_logvar = model.decoder(
-                latent.gather(1, gather_index), persistence=persistence
-            )
+        eps_anchors = epsilon.gather(1, gather_index)
+        tiled_eps = eps_anchors.repeat(n_branches, 1, 1)
+        latent_all = gathered_mu + tiled_eps * gathered_std
+        # Decode all branches in a single batched decoder pass (``BaselineFutureDecoder`` has no
+        # cross-batch operations), then score each branch against the shared target and mask.
+        forecast_mu_all, forecast_logvar_all = model.decoder(
+            latent_all, persistence=tiled_persistence
+        )
+        mu_chunks = forecast_mu_all.split(batch_size, dim=0)
+        lv_chunks = (
+            (None,) * n_branches
+            if forecast_logvar_all is None
+            else forecast_logvar_all.split(batch_size, dim=0)
+        )
+        for name, forecast_mu, forecast_logvar in zip(branch_names, mu_chunks, lv_chunks):
             block, contributing = masked_raw_block_per_anchor(
                 forecast_mu, target, mask, likelihood=likelihood, logvar=forecast_logvar,
                 **density,
@@ -1112,14 +1166,31 @@ def mean_decoded_block(
     if not branches:
         raise ValueError("mean_decoded_block needs at least one branch to score")
     reference_mu = next(iter(branches.values()))[0]
+    batch_size = int(reference_mu.shape[0])
+    branch_names = list(branches.keys())
+    n_branches = len(branch_names)
     gather_index = anchors.to(torch.long)[:, :, None].expand(-1, -1, reference_mu.shape[-1])
     density = forecast_likelihood_terms(model)
+    gathered_mu = torch.cat(
+        [branches[name][0].gather(1, gather_index) for name in branch_names], dim=0
+    )
+    tiled_persistence = (
+        None
+        if persistence is None
+        else persistence.repeat(n_branches, *([1] * (persistence.dim() - 1)))
+    )
+    forecast_mu_all, forecast_logvar_all = model.decoder(
+        gathered_mu, persistence=tiled_persistence
+    )
+    mu_chunks = forecast_mu_all.split(batch_size, dim=0)
+    lv_chunks = (
+        (None,) * n_branches
+        if forecast_logvar_all is None
+        else forecast_logvar_all.split(batch_size, dim=0)
+    )
     scores: Dict[str, torch.Tensor] = {}
     contributing: Optional[torch.Tensor] = None
-    for name, (mu, _) in branches.items():
-        forecast_mu, forecast_logvar = model.decoder(
-            mu.gather(1, gather_index), persistence=persistence
-        )
+    for name, forecast_mu, forecast_logvar in zip(branch_names, mu_chunks, lv_chunks):
         block, contributing = masked_raw_block_per_anchor(
             forecast_mu, target, mask, likelihood=likelihood, logvar=forecast_logvar,
             **density,
@@ -2042,7 +2113,7 @@ def calibration_sums(
         standardised_sq = standardised**2
     else:
         cdf = student_t_cdf(standardised, student_nu)
-        crps = sigma * student_t_crps(standardised, student_nu)
+        crps = sigma * student_t_crps(standardised, student_nu, cdf=cdf)
         # In variance units, so a calibrated forecast still reads 1 (see the argument's note).
         standardised_sq = standardised**2 * predictive_variance_factor(student_nu)
 

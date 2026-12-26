@@ -145,7 +145,7 @@ def step_gain(ctx, acc):
     acc.mean("g_rw", p, g, rw & ak & okc)                        # matched gain, own mask
     acc.mean("g_all", p, g, ak & okc)
     P0 = ctx.arm(ctx.ua("null"))
-    g0 = ctx.gain(P0, ak & okc)[0]
+    g0 = ctx.gain_many([P0], ak & okc, need_cell=False)[0][0]
     acc.mean("g0_rw", p, g0, rw & ak & okc)
     acc.mean("g0_all", p, g0, ak & okc)
     acc.mean("gate", p, ctx.matched["gate"], ak)
@@ -187,8 +187,9 @@ def step_shift(ctx, acc):
             call = call & (ctx.clean(ua["km"], ua["rm"], d) if lag else ua["inside"])
     sel_all = okc & ak & call
     sel = rw & sel_all
-    num = torch.stack([ctx.gain(P[d], sel_all, mean=True)[0] for d in SHIFTS], -1)   # gain at latent means
-    den = ctx.gain(ctx.matched, sel_all, mean=True)[0]
+    shift_res = ctx.gain_many([P[d] for d in SHIFTS] + [ctx.matched], sel_all, mean=True, need_cell=False)
+    num = torch.stack([r[0] for r in shift_res[:-1]], -1)        # gain at latent means
+    den = shift_res[-1][0]
     for tag, m in (("", sel), ("_all", sel_all)):               # reward-window anchors; every clean anchor
         acc.mean("f_num" + tag, p, num, m)
         acc.mean("f_den" + tag, p, den, m)
@@ -223,12 +224,19 @@ def step_heads(ctx, acc):
     D = ctx.donor("A")
     sel = rw & D["ak"] & okc & ctx.mA[:, None]
     dims = E["mu_p"].shape[-1] // M
-    for nm, P in (("m", D["PJ"]), ("s", D["PX"])):
-        G = []
-        for subset in range(2 ** M):
-            off = torch.tensor([(subset >> m) & 1 for m in range(M)], dtype=torch.bool, device=dev).repeat_interleave(dims)
-            G.append(ctx.gain({"mu": torch.where(off, E["mu_p"], P["mu"]), "lv": P["lv"]}, sel, mean=True)[0])
-        acc.mean(f"ho_{nm}", p, torch.stack(G, -1), sel)
+    n_sub = 2 ** M
+    offs = [
+        torch.tensor([(subset >> m) & 1 for m in range(M)], dtype=torch.bool, device=dev).repeat_interleave(dims)
+        for subset in range(n_sub)
+    ]
+    sub_arms = [
+        {"mu": torch.where(off, E["mu_p"], P["mu"]), "lv": P["lv"]}
+        for P in (D["PJ"], D["PX"])
+        for off in offs
+    ]
+    sub_gains = [r[0] for r in ctx.gain_many(sub_arms, sel, mean=True, need_cell=False)]
+    acc.mean("ho_m", p, torch.stack(sub_gains[:n_sub], -1), sel)
+    acc.mean("ho_s", p, torch.stack(sub_gains[n_sub:], -1), sel)
     # R08: lags removed for every head through the removal mask (gate recomputed). Works even on
     # checkpoints trained without `source_running_gap_keys='remove'` or `source_quality_mask=True`
     # by constructing a zero removal mask and a full lag key mask where needed.
@@ -244,10 +252,13 @@ def step_heads(ctx, acc):
         d_rm = torch.zeros((ctx.B, T_len, L), dtype=torch.bool, device=dev) if D["rm"] is None else D["rm"]
         rws = rw & ak & okc
         Ps = ctx.arm(own, km=own_km, rm=own_rm | (lagi > L0))      # long lags removed, own mask
-        acc.mean("long_loss", p, ctx.gm[0] - ctx.gain(Ps, rws)[0], rws)
+        acc.mean("long_loss", p, ctx.gm[0] - ctx.gain_many([Ps], rws, need_cell=False)[0][0], rws)
         acc.mean("g_rw", p, ctx.gm[0], rws)
         cut = d_rm | (lagi <= L0)                                  # short lags removed, joint mask
-        sgc = ctx.gain(ctx.arm(own, d_km, cut), sel)[0] - ctx.gain(ctx.arm(ctx.ua("A"), d_km, cut), sel)[0]
+        g_cut_own, g_cut_don = [
+            r[0] for r in ctx.gain_many([ctx.arm(own, d_km, cut), ctx.arm(ctx.ua("A"), d_km, cut)], sel, need_cell=False)
+        ]
+        sgc = g_cut_own - g_cut_don
         sg = D["gJ"][0] - D["gX"][0]
         acc.mean("short_loss", p, sg - sgc, sel)
         acc.mean("sg", p, sg, sel)
@@ -263,10 +274,12 @@ def step_clamp(ctx, acc):
     acc.mean("c_m_all", p, ctx.gm[0], sel_all)
     # mean query of the other half of the recordings (cross-fit, so a row never shapes its own profile)
     qbar = ctx.run["qbar"][1 - ctx.run["ghalf"][p]][:, None]
-    for mode in ("pos", "static", "rev"):
+    modes = ("pos", "static", "rev")
+    arms = []
+    for mode in modes:
         with core.clamp(ctx.run["model"], mode, qbar):
-            P = ctx.arm(own)
-        g = ctx.gain(P, sel_all)[0]
+            arms.append(ctx.arm(own))
+    for mode, (g, _) in zip(modes, ctx.gain_many(arms, sel_all, need_cell=False)):
         acc.mean(f"c_{mode}", p, g, sel)
         acc.mean(f"c_{mode}_all", p, g, sel_all)
 
@@ -276,9 +289,14 @@ def step_clock(ctx, acc):
     p, E, run = ctx.pos, ctx.E, ctx.run
     D = ctx.donor("A")
     own, don = ctx.ua("own"), ctx.ua("A")
-    # the donor's own run: its FHR with its UA
+    # the donor's own run: its FHR with its UA (skip unused dense decoder when supported)
+    no_dec = run.get("no_decode")
+    if no_dec is None:
+        no_dec = core.supports_no_decode(run["model"])
+        run["no_decode"] = no_dec
     with torch.no_grad():
-        od = run["model"](*run["task"]._build_forward_inputs(ctx.ab))
+        don_inputs = run["task"]._build_forward_inputs(ctx.ab)
+        od = run["model"](*don_inputs, decode=False) if no_dec else run["model"](*don_inputs)
     sl = E["sl"]
     akd = ctx.any_key(don["km"], don["rm"])
     ak = ctx.any_key(own["km"], own["rm"])
@@ -385,7 +403,7 @@ def step_groups(ctx, acc):
         slow = ctx.run["slow"]
         if slow is not None:                                     # R50: slow UA channels taken from the donor
             Pn = ctx.arm(ctx.swapped(own, ctx.ua("A"), slow), D["km"], D["rm"])
-            acc.mean("g_slow", p, ctx.gain(Pn, sel)[0], sel)
+            acc.mean("g_slow", p, ctx.gain_many([Pn], sel, need_cell=False)[0][0], sel)
 
 
 # ----------------------------------------------------------------------------- 8. irf
@@ -501,14 +519,16 @@ def step_lag_traj(ctx, acc):
     kl_q90 = float(kl_edges[9])
     top_mask = pos_kl & (kl_tot >= kl_q90)
     rest_mask = ak & ~top_mask
-    seg_top_mask = torch.zeros_like(pos_kl)
-    seg_top_thr = torch.full((ctx.B,), torch.nan, device=kl_tot.device, dtype=kl_tot.dtype)
-    for i in range(ctx.B):
-        v = kl_tot[i][pos_kl[i]]
-        if v.numel():
-            thr = float(torch.quantile(v.double(), 0.9).item())
-            seg_top_mask[i] = pos_kl[i] & (kl_tot[i] >= thr)
-            seg_top_thr[i] = thr
+    # Vectorised per-segment 90th percentile in one host copy (avoids $B$ GPU-CPU syncs/batch).
+    kl_np = kl_tot.detach().double().cpu().numpy()
+    pos_np = pos_kl.detach().cpu().numpy()
+    masked_kl = np.where(pos_np, kl_np, np.nan)
+    has_pos = pos_np.any(axis=1)
+    thr_np = np.full(ctx.B, np.nan, dtype=np.float64)
+    if has_pos.any():
+        thr_np[has_pos] = np.nanquantile(masked_kl[has_pos], 0.9, axis=1)
+    seg_top_thr = torch.as_tensor(thr_np, device=kl_tot.device, dtype=kl_tot.dtype)
+    seg_top_mask = pos_kl & (kl_tot >= seg_top_thr[:, None])
 
     acc.mean("kl_all", p, kl_tot, ak)
     acc.mean("kl_top", p, kl_tot, top_mask)

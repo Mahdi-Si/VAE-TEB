@@ -283,6 +283,197 @@ def target_value_summary(target: Any) -> Dict[str, Any]:
 # =================================================================================================
 # The population pass
 # =================================================================================================
+def _try_fast_hdf5_probe(
+    loader: Any,
+    *,
+    configured_files: Optional[Sequence[str]],
+    required_fields: Sequence[str],
+    max_batches: Optional[int],
+) -> Optional[Dict[str, Any]]:
+    r"""Metadata-only probe fast path for a ``DataLoader`` over ``CombinedHDF5Dataset``.
+
+    Reads only the lightweight 1-D / per-step metadata columns directly from the HDF5 shards
+    instead of decompressing all 2-D scattering/phase coefficient tensors for every sample.
+    Advances ``loader.sampler`` identically to a full loader iteration and validates
+    ``required_fields`` on the first collated sample so downstream RNG streams and schema checks
+    remain bit-for-bit identical.
+
+    Args:
+        loader: Candidate evaluation dataloader.
+        configured_files: Paths configured in ``vae_test_datasets``, or ``None``.
+        required_fields: Fields that must be present on batch 0.
+        max_batches: Batch limit; when set, falls back to the standard loop.
+
+    Returns:
+        Completed probe record dict, or ``None`` if ``loader`` is not eligible for the fast path.
+    """
+    from torch.utils.data import DataLoader, Subset
+
+    if max_batches is not None or not isinstance(loader, DataLoader):
+        return None
+    base = loader.dataset
+    subset_indices: Optional[Sequence[int]] = None
+    if isinstance(base, Subset):
+        subset_indices = base.indices
+        base = base.dataset
+    if not (hasattr(base, "index_map") and hasattr(base, "paths") and hasattr(base, "_open_handle")):
+        return None
+
+    # Advance the sampler exactly once, matching a full ``for batch in loader`` pass.
+    sampler_order = list(loader.sampler) if loader.sampler is not None else list(range(len(loader.dataset)))
+    if not sampler_order:
+        return None
+
+    # Validate required fields using one real collated sample (without spawning loader workers).
+    sample0 = loader.dataset[int(sampler_order[0])]
+    collate = loader.collate_fn
+    batch0 = collate([sample0]) if callable(collate) else sample0
+    fields_seen = _field_names(batch0)
+    _check_required_fields(fields_seen, required_fields)
+
+    import h5py
+    import math
+    import os
+
+    n_samples = len(sampler_order)
+    batch_size = int(loader.batch_size or 1)
+    n_batches = math.ceil(n_samples / batch_size)
+
+    # Map each sampler position to ``(file_idx, sample_idx)`` in ``base.index_map``.
+    raw_indices = (
+        [int(subset_indices[i]) for i in sampler_order]
+        if subset_indices is not None
+        else [int(i) for i in sampler_order]
+    )
+    index_map = base.index_map
+    file_of = np.empty(n_samples, dtype=np.int64)
+    row_of = np.empty(n_samples, dtype=np.int64)
+    for pos, idx in enumerate(raw_indices):
+        fi, si = index_map[idx]
+        file_of[pos] = fi
+        row_of[pos] = si
+
+    step_win = base._step_window() if getattr(base, "trim_minutes", None) is not None else slice(None)
+    load_fields = getattr(base, "load_fields", None)
+    want_field = lambda name: load_fields is None or name in load_fields  # noqa: E731
+
+    guids_arr = np.empty(n_samples, dtype=object)
+    sources_arr = np.empty(n_samples, dtype=object)
+    per_file: Counter = Counter()
+    per_cs_label: Counter = Counter()
+    per_bg_label: Counter = Counter()
+    per_target_class: Counter = Counter()
+    weight_summaries: List[Dict[str, Any]] = []
+    target_summaries: List[Dict[str, Any]] = []
+    shards_by_guid: Dict[str, Set[str]] = defaultdict(set)
+    epochs: List[float] = []
+    onsets: List[float] = []
+    second_stage: List[float] = []
+
+    for fi, path in enumerate(base.paths):
+        positions = np.flatnonzero(file_of == fi)
+        if not positions.size:
+            continue
+        basename = os.path.basename(path)
+        rows = row_of[positions]
+        uniq_rows, inv = np.unique(rows, return_inverse=True)
+        with h5py.File(path, "r") as hf:
+            avail = set(hf.keys())
+            if want_field("guid") and "guid" in avail:
+                g_all = hf["guid"].asstr()[:]
+                g_vals = g_all[rows]
+            else:
+                g_vals = np.full(positions.size, "unknown", dtype=object)
+            guids_arr[positions] = g_vals
+            sources_arr[positions] = basename
+            per_file[basename] += int(positions.size)
+            for g in set(g_vals.tolist()):
+                shards_by_guid[str(g)].add(basename)
+
+            if want_field("cs_label") and "cs_label" in avail:
+                cs_vals = hf["cs_label"][:][rows].astype(bool)
+                n_true = int(cs_vals.sum())
+                if n_true:
+                    per_cs_label["True"] += n_true
+                if positions.size - n_true:
+                    per_cs_label["False"] += int(positions.size - n_true)
+            if want_field("bg_label") and "bg_label" in avail:
+                bg_vals = hf["bg_label"][:][rows].astype(bool)
+                n_true = int(bg_vals.sum())
+                if n_true:
+                    per_bg_label["True"] += n_true
+                if positions.size - n_true:
+                    per_bg_label["False"] += int(positions.size - n_true)
+
+            w_sub = None
+            if want_field("weight") and "weight" in avail:
+                w_all = hf["weight"][:]
+                if w_all.ndim >= 2:
+                    w_all = w_all[:, step_win]
+                w_sub = w_all[rows]
+                weight_summaries.append(weight_distribution(w_sub))
+
+            if want_field("target") and "target" in avail:
+                t_all = hf["target"][:]
+                if t_all.ndim >= 2:
+                    t_all = t_all[:, step_win]
+                t_sub = t_all[rows]
+                target_summaries.append(target_value_summary(t_sub))
+                for idx_r in range(t_sub.shape[0]):
+                    row_t = np.atleast_1d(t_sub[idx_r]).ravel()
+                    row_w = (
+                        np.atleast_1d(w_sub[idx_r]).ravel()
+                        if w_sub is not None
+                        else np.ones_like(row_t)
+                    )
+                    code = labels.clinical_class_code(row_t, row_w)
+                    per_target_class[str(labels.class_name(code))] += 1
+
+            if want_field("epoch") and "epoch" in avail:
+                epochs.extend(hf["epoch"][:][rows].astype(np.float64).ravel().tolist())
+            if want_field("time_from_labor_onset") and "time_from_labor_onset" in avail:
+                onsets.extend(hf["time_from_labor_onset"][:][rows].astype(np.float64).ravel().tolist())
+            if want_field("second_stage_onset") and "second_stage_onset" in avail:
+                second_stage.extend(hf["second_stage_onset"][:][rows].astype(np.float64).ravel().tolist())
+
+    guids = [str(g) for g in guids_arr.tolist()]
+    sources = [str(s) for s in sources_arr.tolist()]
+    _check_no_guid_spans_two_shards(shards_by_guid)
+
+    record: Dict[str, Any] = {
+        "n_samples": n_samples,
+        "n_batches": n_batches,
+        "n_unique_guids": len(set(guids)),
+        "batch_fields": fields_seen,
+        "per_file": dict(sorted(per_file.items())),
+        "per_cs_label": dict(sorted(per_cs_label.items())),
+        "per_bg_label": dict(sorted(per_bg_label.items())),
+        "per_target_class": dict(sorted(per_target_class.items())),
+        "target_values": _merge_target_summaries(target_summaries),
+        "weight": _merge_weight_summaries(weight_summaries),
+        "epoch": _epoch_summary(epochs),
+        "time_from_labor_onset": {
+            "n_values": len(onsets),
+            "n_nan": (
+                int(np.sum(~np.isfinite(np.asarray(onsets, dtype=np.float64)))) if onsets else 0
+            ),
+        },
+        "second_stage_onset": {
+            "n_values": len(second_stage),
+            "n_nan": (
+                int(np.sum(~np.isfinite(np.asarray(second_stage, dtype=np.float64))))
+                if second_stage else 0
+            ),
+        },
+        "max_batches": max_batches,
+    }
+    if configured_files is not None:
+        _check_every_file_contributed(configured_files, per_file, capped=False)
+    record["guids"] = guids
+    record["source_files"] = sources
+    return record
+
+
 def run_probe(
     loader: Any,
     *,
@@ -312,6 +503,22 @@ def run_probe(
             configured file yields no samples on an uncapped pass, or if a GUID appears in more than
             one shard.
     """
+    fast = _try_fast_hdf5_probe(
+        loader,
+        configured_files=configured_files,
+        required_fields=required_fields,
+        max_batches=max_batches,
+    )
+    if fast is not None:
+        logger.info(
+            f"loader probe (metadata fast path): {fast['n_samples']} samples over "
+            f"{fast['n_batches']} batches from {len(fast['per_file'])} file(s), "
+            f"{fast['n_unique_guids']} recordings; classes {dict(fast['per_target_class'])}"
+        )
+        if output_dir is not None:
+            write_probe(fast, output_dir)
+        return fast
+
     per_file: Counter = Counter()
     per_cs_label: Counter = Counter()
     per_bg_label: Counter = Counter()

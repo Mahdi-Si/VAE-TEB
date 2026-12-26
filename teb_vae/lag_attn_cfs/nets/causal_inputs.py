@@ -1257,6 +1257,7 @@ class CausalWarmupInputs:
         ua_level: Optional[torch.Tensor] = None,
         ua_valid: Optional[torch.Tensor] = None,
         target_step_valid: Optional[torch.Tensor] = None,
+        decode: bool = True,
     ) -> Dict[str, torch.Tensor]:
         r"""Run the full pipeline, decoding a tiled anchor set.
 
@@ -1453,14 +1454,18 @@ class CausalWarmupInputs:
 
         # Decode at the tiled anchors. A gather rather than a slice, because the anchors are no
         # longer a contiguous prefix; and the same index for both branches, so base and full are
-        # two latents through one decoder at one anchor set.
-        gather_index = anchor_index[:, :, None].expand(-1, -1, self.d_z)
-        mu_base, logvar_base = self.decoder(
-            z_prior.gather(1, gather_index), persistence=persistence
-        )
-        mu_full, logvar_full = self.decoder(
-            z_post.gather(1, gather_index), persistence=persistence
-        )
+        # two latents through one decoder at one anchor set. Callers that only need the encoder
+        # states, attention weights, posterior parameters, or $K_t$ may pass ``decode=False`` to
+        # skip both dense decoder invocations.
+        mu_base = logvar_base = mu_full = logvar_full = None
+        if decode:
+            gather_index = anchor_index[:, :, None].expand(-1, -1, self.d_z)
+            mu_base, logvar_base = self.decoder(
+                z_prior.gather(1, gather_index), persistence=persistence
+            )
+            mu_full, logvar_full = self.decoder(
+                z_post.gather(1, gather_index), persistence=persistence
+            )
 
         # The per-lag attribution: K_t says how much the source moved the belief, the attention
         # weights say from which lag. Head-structured, so the split is an additive decomposition
@@ -1487,10 +1492,6 @@ class CausalWarmupInputs:
             "source_state": h_u,
             "attended_source_heads": attended_heads,
             "attn_weights": alpha,
-            "mu_base": mu_base,
-            "logvar_base": logvar_base,
-            "mu_full": mu_full,
-            "logvar_full": logvar_full,
             "kld_per_t": kld_per_t,
             "kld_per_t_per_head": kld_per_t_per_head,
             "source_kl_lag_map": source_kl_lag_map,
@@ -1499,6 +1500,11 @@ class CausalWarmupInputs:
             "anchor_index": anchor_index,
             "anchor_valid": anchor_valid,
         }
+        if decode:
+            outputs["mu_base"] = mu_base
+            outputs["logvar_base"] = logvar_base
+            outputs["mu_full"] = mu_full
+            outputs["logvar_full"] = logvar_full
         if persistence is not None:
             # Returned so the permutation control's re-decode carries the SAME matched, target-only
             # tensor: a shuffled forecast decoded without the residual would differ from the matched

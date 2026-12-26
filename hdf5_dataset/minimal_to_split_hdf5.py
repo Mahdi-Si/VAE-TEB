@@ -51,10 +51,12 @@ import argparse
 import dataclasses
 import json
 import logging
+import multiprocessing as mp
 import os
 import random
 import subprocess
 import sys
+from concurrent.futures import ProcessPoolExecutor
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 #: Repository root: ``hdf5_dataset/minimal_to_split_hdf5.py`` -> up two.
@@ -193,10 +195,19 @@ def round_mantissa(x: np.ndarray, bits: int) -> np.ndarray:
     return np.where(np.isfinite(x), out, x)
 
 
-def compact(src: str, dst: str, half_precision: bool, mantissa_bits: int = 10) -> None:
+def compact(
+    src: str,
+    dst: str,
+    half_precision: bool,
+    mantissa_bits: int = 10,
+    compression: str = "gzip",
+) -> None:
     """Copy *src* into *dst*: the same datasets, attributes and chunks, the coefficient blocks in
     float16 under *half_precision* (rounded to *mantissa_bits*), every dataset but ``guid`` with
-    gzip + shuffle."""
+    the requested compression (``'gzip'``, ``'lzf'``, or ``'none'``) + shuffle."""
+    comp = None if compression == "none" else compression
+    comp_opts = 4 if comp == "gzip" else None
+    use_shuffle = comp is not None
     with h5py.File(src, "r") as s, h5py.File(dst, "w") as d:
         for key, value in s.attrs.items():
             d.attrs[key] = value
@@ -205,8 +216,9 @@ def compact(src: str, dst: str, half_precision: bool, mantissa_bits: int = 10) -
             dtype = np.float16 if half_precision and name in COEFFICIENT_BLOCKS else ds.dtype
             new = d.create_dataset(
                 name, shape=ds.shape, maxshape=ds.maxshape, dtype=dtype, chunks=ds.chunks,
-                compression=None if is_str else "gzip", compression_opts=None if is_str else 4,
-                shuffle=not is_str)
+                compression=None if is_str else comp,
+                compression_opts=None if is_str else comp_opts,
+                shuffle=False if is_str else use_shuffle)
             for key, value in ds.attrs.items():
                 new.attrs[key] = value
             for a in range(0, ds.shape[0], BATCH_ROWS):
@@ -219,6 +231,17 @@ def compact(src: str, dst: str, half_precision: bool, mantissa_bits: int = 10) -
                     new[a:a + BATCH_ROWS] = ds[a:a + BATCH_ROWS]
         if half_precision and mantissa_bits < 10:
             d.attrs["float16_mantissa_bits"] = mantissa_bits
+
+
+def _compact_and_replace(
+    full: str, final: str, half_precision: bool, mantissa_bits: int, compression: str
+) -> Tuple[str, float]:
+    """Compact ``full`` into ``final`` atomically and remove ``full`` (top-level for spawn pool)."""
+    partial = final + ".partial"
+    compact(full, partial, half_precision, mantissa_bits, compression=compression)
+    os.replace(partial, final)
+    os.remove(full)
+    return final, os.path.getsize(final) / 1e6
 
 
 def compute_statistics(files: Sequence[str], output_file: str, trim_minutes: float,
@@ -246,11 +269,14 @@ def main(minimal_paths: Sequence[str], output_dir: str, last_hours: Optional[flo
          phase_operator: Optional[str] = None, device: Optional[str] = None,
          scatter_batch_size: Optional[int] = None, trim_minutes: Optional[float] = None,
          compute_stats: Optional[bool] = None, verbose: Optional[bool] = None,
-         quality: Optional[str] = None) -> int:
+         quality: Optional[str] = None, compression: Optional[str] = None) -> int:
     """Apply the defaults, select, split, transform, compact and compute the statistics."""
     quality = None if quality == "off" else quality
     if quality is not None and quality not in QUALITY_RULES:
         raise ValueError(f"quality={quality!r}; valid: None, {sorted(QUALITY_RULES)}")
+    compression = "gzip" if compression is None else str(compression)
+    if compression not in ("gzip", "lzf", "none"):
+        raise ValueError(f"compression={compression!r}; valid: 'gzip', 'lzf', 'none'")
     last_hours = 4.0 if last_hours is None else float(last_hours)
     max_gap_fraction = 0.10 if max_gap_fraction is None else float(max_gap_fraction)
     test_fraction = 0.2 if test_fraction is None else float(test_fraction)
@@ -298,36 +324,46 @@ def main(minimal_paths: Sequence[str], output_dir: str, last_hours: Optional[flo
     torch_device = torch.device(device) if device else None
 
     files: Dict[str, List[str]] = {"train": [], "test": []}
-    for (split, sg), grp in guids.groupby(["split", "subgroup"], sort=True):
-        final = os.path.join(output_dir, split, f"{sg}.hdf5")
-        files[split].append(os.path.abspath(final))
-        records = grp["record_path"].tolist()
-        if bfd.is_complete(
-            final, cnp.guid_set_digest(records), source, quality_version,
-            transform=cnp.CAUSAL, leg_alignment=leg_alignment, phase_operator=phase_operator,
-        ):
-            with h5py.File(final, "r") as f:
-                other = {k: f.attrs.get(f"quality_{k}") for k in rules}
-            if any(other[k] != v for k, v in rules.items()):
-                raise ValueError(f"{final} was built with other quality rules ({other}); use "
-                                 f"another output_dir")
-            logger.info(f"complete, skipped: {final}")
-            continue
-        os.makedirs(os.path.dirname(final), exist_ok=True)
-        full = final + ".full.partial"
-        cnp.create_hdf5_for_masks(full, masks, len_sequence=cnp.SEQUENCE_LENGTH,
-                                  records_list=records, source_pickle_path=source)
-        target, cs, bg = cnp.SUBGROUP_META[sg]
-        errors = cnp.create_hdf5_dataset_from_records_list(
-            full, records, cs, bg, target, masks, labor_map, ss_map, device=torch_device,
-            scatter_batch_size=int(scatter_batch_size or 64), verbose=bool(verbose),
-            transform=cnp.CAUSAL)
-        if errors:
-            raise RuntimeError(f"{final}: {len(errors)} records failed, e.g. {errors[:3]}")
-        compact(full, final + ".partial", half_precision, mantissa_bits)
-        os.replace(final + ".partial", final)
-        os.remove(full)
-        logger.info(f"wrote {final}: {os.path.getsize(final) / 1e6:.1f} MB")
+    compact_futures = []
+    compact_pool = ProcessPoolExecutor(max_workers=min(2, max(1, (os.cpu_count() or 2) // 2)),
+                                       mp_context=mp.get_context("spawn"))
+    try:
+        for (split, sg), grp in guids.groupby(["split", "subgroup"], sort=True):
+            final = os.path.join(output_dir, split, f"{sg}.hdf5")
+            files[split].append(os.path.abspath(final))
+            records = grp["record_path"].tolist()
+            if bfd.is_complete(
+                final, cnp.guid_set_digest(records), source, quality_version,
+                transform=cnp.CAUSAL, leg_alignment=leg_alignment, phase_operator=phase_operator,
+            ):
+                with h5py.File(final, "r") as f:
+                    other = {k: f.attrs.get(f"quality_{k}") for k in rules}
+                if any(other[k] != v for k, v in rules.items()):
+                    raise ValueError(f"{final} was built with other quality rules ({other}); use "
+                                     f"another output_dir")
+                logger.info(f"complete, skipped: {final}")
+                continue
+            os.makedirs(os.path.dirname(final), exist_ok=True)
+            full = final + ".full.partial"
+            cnp.create_hdf5_for_masks(full, masks, len_sequence=cnp.SEQUENCE_LENGTH,
+                                      records_list=records, source_pickle_path=source)
+            target, cs, bg = cnp.SUBGROUP_META[sg]
+            errors = cnp.create_hdf5_dataset_from_records_list(
+                full, records, cs, bg, target, masks, labor_map, ss_map, device=torch_device,
+                scatter_batch_size=int(scatter_batch_size or 64), verbose=bool(verbose),
+                transform=cnp.CAUSAL)
+            if errors:
+                raise RuntimeError(f"{final}: {len(errors)} records failed, e.g. {errors[:3]}")
+            # Pipeline CPU compaction on a background worker while GPU transforms the next subgroup.
+            compact_futures.append(
+                compact_pool.submit(_compact_and_replace, full, final, half_precision, mantissa_bits, compression)
+            )
+        for fut in compact_futures:
+            done_path, size_mb = fut.result()
+            logger.info(f"wrote {done_path}: {size_mb:.1f} MB")
+    finally:
+        compact_pool.shutdown(wait=True)
+        m2f.MinimalAdaptor.close_handles()
 
     stat_path = os.path.abspath(os.path.join(output_dir, "stats.hdf5"))
     if compute_stats is None or compute_stats:
