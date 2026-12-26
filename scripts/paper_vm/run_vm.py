@@ -391,7 +391,8 @@ RUN_ARGS = dict(
     # stats: the TRAINING stats; None = dataset_config.stat_path of that resolved_config.yaml.
     # Only lag_attn_transformer_cfs checkpoints (its IRF/hybrid variants included).
     checkpoints=[
-        dict(name="ckpt199", ckpt="tmp/checkpoint199/lag-attn-trf-cfs-epoch=199 - Copy.ckpt", stats=None),
+        dict(name="ckpt199", ckpt="/data/deid/isilon/MS_model/q3_2026/lag_attn_transformer_cfs_new/2026-12-08--[21-17]-lag_attn_trf_cfs_s8_revised/model_checkpoints/lag-attn-trf-cfs-epoch=221 - Copy.ckpt",
+             stats="/data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/stats.hdf5"),
         # dict(name="ckpt249", ckpt="tmp/checkpoint249/lag-attn-trf-cfs-epoch=249.ckpt", stats=None),
     ],
     # Data source A: built fold shards on this machine (quality build). All splits are used alike as evaluation data.
@@ -406,12 +407,14 @@ RUN_ARGS = dict(
     # Data source B: the minimal export (vm_inputs.tar at the repo root, unpacked once if inputs are missing).
     inputs_tar="vm_inputs.tar",
     inputs_sha256="e9b14a4e058222fd53b7b702de1bc714ae61a59cc5c3dbb857a82096651a339c",
+    # ckpt="/data/deid/isilon/MS_model/q3_2026/lag_attn_transformer_cfs_new/2026-12-08--[21-17]-lag_attn_trf_cfs_s8_revised/model_checkpoints/lag-attn-trf-cfs-epoch=199 - Copy.ckpt",   # checkpoint 199; resolved_config.yaml beside it
+    stats="/data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/stats.hdf5",  # the TRAINING stats (stat_path of its config)
     minimal_dir="tmp/dataset",                        # acidosis.hdf5 healthy.hdf5 hie.hdf5
     last_hours=12,
     overlap=0.5,                                      # 0.5879 = decoded steps tile each recording exactly
     balance_healthy=True,
-    horizons=[12, 4],                                 # lag analysis + main eval per checkpoint (GPU hours); [12] halves it
-    analysis_horizons=[12, 6, 4],                     # per H: population dump (GPU) + five analyses (CPU, minutes)
+    horizons=[12, 4],                                 # each: lag analysis + main eval; [12] halves the time
+    analysis_horizons=[12, 6, 4],
     build_only=False,                                 # True: stop after the dataset build (step 1)
     data=None,                                        # None: tmp/dataset/pop_last12h_ov0.5
     out="tmp/paper_eval_vm",

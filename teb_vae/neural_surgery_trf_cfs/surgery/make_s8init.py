@@ -39,7 +39,7 @@ from train.graph_models_utils import check_model_class, load_checkpoint_strict, 
 KEY = "decoder.persistence_lag_weight"
 #: The IDE entry: set ``source`` and press Run. ``output`` None writes ``<source stem>-s8init.ckpt``.
 RUN_ARGS: Dict[str, Any] = dict(
-    source="SET_ME/lag-attn-trf-cfs-epoch=443.ckpt",
+    source="/data/deid/isilon/MS_model/q3_2026/lag_attn_transformer_cfs_new/2026-11-10--[21-24]-lag_attn_trf_cfs_revised/model_checkpoints/lag-attn-trf-cfs-epoch=679.ckpt",
     output=None,
     lags=38,
 )

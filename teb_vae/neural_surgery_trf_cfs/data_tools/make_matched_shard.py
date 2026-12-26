@@ -66,8 +66,8 @@ ASSETS = Path(__file__).resolve().parents[1] / "assets"
 
 #: Run-button inputs. Edit ``src`` (and ``dst`` if needed) and run the file with no arguments.
 RUN_ARGS = {
-    "src": r"/path/to/large_shard.hdf5",
-    "reference": ASSETS / "acidosis_no_cs_profile.json",   # a profile JSON or a reference HDF5 shard
+    "src": r"/data/deid/isilon/MS_model/new-pickles/send--/healthy_no_bg_no_cs.hdf5",
+    "reference": r"/data/deid/isilon/MS_model/new-pickles/send--/acidosis_no_cs.hdf5",   # a profile JSON or a reference HDF5 shard
     "dst": None,                                  # None: <src dir>/<src stem>_matched_<ref name>.hdf5
     "label_filter": {"bg_label": 0, "cs_label": 0},
     "exclude_reference_guids": True,              # used with an HDF5 reference only

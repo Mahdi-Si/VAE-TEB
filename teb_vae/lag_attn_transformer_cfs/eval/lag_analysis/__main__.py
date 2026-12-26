@@ -431,25 +431,42 @@ def main(argv=None):
 RUN_ARGS = {
     # The checkpoint to analyse. Run once for the new run's best checkpoint and once for the
     # checkpoint it started from (epoch 369 or 400), with the same shards and stats.
-    "checkpoint": "/data/deid/isilon/MS_model/q3_2026/lag_attn_transformer_cfs_new/2026-11-18--[12-40]-lag_attn_trf_cfs_revised/model_checkpoints/lag-attn-trf-cfs-epoch=369.ckpt",
+    "checkpoint": r"/data/deid/isilon/MS_model/q3_2026/lag_attn_transformer_cfs_new/2026-12-02--[18-31]-lag_attn_trf_cfs_s8_revised/model_checkpoints/lag-attn-trf-cfs-epoch=285 - Copy.ckpt",
     # Shard files or globs, evaluated together as one set. None = the run's own test shards
     # (dataset_config.vae_test_datasets of its resolved config). To fill the "adverse" block of the
     # report, list the run's test shards here plus acidosis and HIE shards OF THE SAME BUILD.
-    "shards": None,
+    "shards": [
+    r"/data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/k_fold_cross_validation_dataset/fold_1/train/acidosis_no_cs.hdf5",
+    r"/data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/k_fold_cross_validation_dataset/fold_1/train/hie_cs.hdf5",
+    r"/data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/k_fold_cross_validation_dataset/fold_1/train/hie_no_cs.hdf5",
+    r"/data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/k_fold_cross_validation_dataset/fold_1/test/acidosis_cs.hdf5",
+    r"/data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/k_fold_cross_validation_dataset/fold_1/test/acidosis_no_cs.hdf5",
+    # r"/data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/k_fold_cross_validation_dataset/fold_1/test/healthy_bg_cs.hdf5",
+    r"/data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/k_fold_cross_validation_dataset/fold_1/train/acidosis_cs.hdf5",
+    # r"/data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/k_fold_cross_validation_dataset/fold_1/test/healthy_bg_no_cs.hdf5",
+    # r"/data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/k_fold_cross_validation_dataset/fold_1/test/healthy_no_bg_cs.hdf5",
+    r"/data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/k_fold_cross_validation_dataset/fold_1/test/healthy_no_bg_no_cs.hdf5",
+    r"/data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/k_fold_cross_validation_dataset/fold_1/test/hie_cs.hdf5",
+    r"/data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/k_fold_cross_validation_dataset/fold_1/test/hie_no_cs.hdf5",
+    r"/data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/k_fold_cross_validation_dataset/fold_1/val/acidosis_cs.hdf5",
+    r"/data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/k_fold_cross_validation_dataset/fold_1/val/acidosis_no_cs.hdf5",
+    r"/data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/k_fold_cross_validation_dataset/fold_1/val/hie_cs.hdf5",
+    r"/data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/k_fold_cross_validation_dataset/fold_1/val/hie_no_cs.hdf5",
+    ],
     # The normalisation statistics the checkpoint was trained with. None = the resolved config's stat_path.
     "stats": None,
     # Output folder. None = <run folder>/lag_analysis/<checkpoint name>, beside model_checkpoints;
     # the copy without figures goes to the same path + "_send".
-    "out": None,
+    "out": r"/data/deid/isilon/MS_model/q3_2026/lag_attn_transformer_cfs_new/2026-12-02--[18-31]-lag_attn_trf_cfs_s8_revised/test_results",
     # Resolved training config; None = the resolved_config.yaml beside the checkpoint.
     "config": None,
     "steps": None,        # None = all steps; or e.g. "gain,shift,events"
-    "max_hours": None,    # None = 6.0 hours before delivery (always uniform 30-min bins)
+    "max_hours": 12,    # None = 6.0 hours before delivery (always uniform 30-min bins)
     "max_guids": None,    # None = every recording; a small number for a quick try
-    "batch_size": None,   # None = 16
+    "batch_size": 128,   # None = 16
     "num_workers": None,  # None = 2
     "k_samples": None,    # None = 8 latent samples
-    "device": None,       # None = cuda if available
+    "device": "cuda:0",       # None = cuda if available
     "force": False,       # True = redo steps whose result file exists
 }
 

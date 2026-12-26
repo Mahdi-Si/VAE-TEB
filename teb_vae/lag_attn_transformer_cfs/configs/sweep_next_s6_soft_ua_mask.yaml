@@ -42,7 +42,7 @@ model_config:
   # The rung-6 warm start; see the header. SET THIS PATH to the file make_s6init.py wrote on the
   # training machine. The placeholder fails loudly at load time rather than training from random
   # weights; the load is strict, so a file that does not align is refused too. [null]
-  core_model_checkpoint: SET_ME/lag-attn-trf-cfs-epoch=524-s6init.ckpt
+  core_model_checkpoint: /data/deid/isilon/MS_model/q3_2026/lag_attn_transformer_cfs_new/2026-11-10--[21-24]-lag_attn_trf_cfs_revised/model_checkpoints/lag-attn-trf-cfs-epoch=679-s8init.ckpt
 
   VAE_model:
     # --- Rung 1: a direct AR(6) skip on the target's own history -------------------------------

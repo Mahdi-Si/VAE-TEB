@@ -105,7 +105,22 @@ from kymatio.scattering1d import filter_bank as _kymatio_filter_bank
 from kymatio.scattering1d.filter_bank import scattering_filter_factory
 from kymatio.scattering1d.utils import compute_minimum_support_to_pad
 
-from hdf5_dataset import VENDORED_KYMATIO
+# from hdf5_dataset import VENDORED_KYMATIO
+
+
+
+import os
+import sys
+
+#: The kymatio checkout committed in this repository -- the directory holding ``setup.py``, whose
+#: ``kymatio`` subdirectory is the importable package.
+VENDORED_KYMATIO = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "kymatio"
+)
+
+if VENDORED_KYMATIO in sys.path:
+    sys.path.remove(VENDORED_KYMATIO)
+sys.path.insert(0, VENDORED_KYMATIO)
 
 # The bank below is the one the stored coefficients were built on. Importing this package pins the
 # vendored checkout to the front of sys.path, but a process that imported kymatio before reaching

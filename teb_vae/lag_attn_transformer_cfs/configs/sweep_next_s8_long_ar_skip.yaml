@@ -36,7 +36,7 @@ base: sweep_next_s7_tolerant_ua_tails.yaml
 general_config:
   # The rung-7 run ended at 0.003 * 0.1 = 0.0003 after its epoch-400 milestone; continue there,
   # with the default 2000-step ramp from zero, and drop x0.1 at epoch 150 of this run.
-  lr: 0.0003
+  lr: 0.003
   lr_milestone: [150, 300]
   epochs: 400
   # The rung-7 run's own batch (its resolved_config.yaml), so the gradient noise matches. [128]
@@ -46,7 +46,7 @@ general_config:
 
 model_config:
   # SET THIS PATH to the file make_s8init.py wrote. [rung 7: the s7init file]
-  core_model_checkpoint: SET_ME/lag-attn-trf-cfs-epoch=443-s8init.ckpt
+  core_model_checkpoint: /data/deid/isilon/MS_model/q3_2026/lag_attn_transformer_cfs_new/2026-11-10--[21-24]-lag_attn_trf_cfs_revised/model_checkpoints/lag-attn-trf-cfs-epoch=679-s8init.ckpt
 
   VAE_model:
     # Rung 8: 38 lags = 148 s, the full lag window of the source attention. [6]

@@ -85,13 +85,13 @@ general_config:
   # The rung-6 run trained at 0.003 and dropped to 0.0003 at epoch 400, so the epoch-424 weights
   # sit at 0.0003. A warm start continues there. [0.0003, the default; stated because the rung-6
   # run's own file differed]
-  lr: 0.0003
+  lr: 0.003
 
 model_config:
   # The rung-7 warm start; see the header. SET THIS PATH to the file init_s7.py wrote on the
   # training machine. The placeholder fails loudly at load time rather than training from random
   # weights; the load is strict, so a file that does not align is refused too. [null]
-  core_model_checkpoint: SET_ME/lag-attn-trf-cfs-epoch=424-s7init.ckpt
+  core_model_checkpoint: null
 
   VAE_model:
     # THE KL WARM-UP OF THE DEFAULT STAYS (beta from 0 to 1 over 50 epochs), as in rung 6, which was

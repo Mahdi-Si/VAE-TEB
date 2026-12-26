@@ -122,8 +122,8 @@ general_config:
   # dense T_valid - F; worked example 10 against 136), and spending that saving on a larger batch
   # would confound the comparison with a different gradient-noise scale.
   batch_size:
-    train: 128
-    test: 128
+    train: 228
+    test: 228
 
   folders_config:
     # IDENTITY, not a preference: a shared output tree makes two models' runs indistinguishable by
@@ -1131,32 +1131,32 @@ dataset_config:
   # and `target_quality_mask` need its quality datasets. Compare the list with
   # pre_training_dataset/dataset_files.yaml on the box before a run.
   vae_train_datasets:
-    - /data1/fetal-heart-tracing/HDF5_Datasets/last-12-hours-causal-p50-ua-masked-2026-10-27/pre_training_dataset/train/healthy_bg_cs/shard_000.hdf5
-    - /data1/fetal-heart-tracing/HDF5_Datasets/last-12-hours-causal-p50-ua-masked-2026-10-27/pre_training_dataset/train/healthy_bg_cs/shard_001.hdf5
-    - /data1/fetal-heart-tracing/HDF5_Datasets/last-12-hours-causal-p50-ua-masked-2026-10-27/pre_training_dataset/train/healthy_bg_no_cs/shard_000.hdf5
-    - /data1/fetal-heart-tracing/HDF5_Datasets/last-12-hours-causal-p50-ua-masked-2026-10-27/pre_training_dataset/train/healthy_bg_no_cs/shard_001.hdf5
-    - /data1/fetal-heart-tracing/HDF5_Datasets/last-12-hours-causal-p50-ua-masked-2026-10-27/pre_training_dataset/train/healthy_bg_no_cs/shard_002.hdf5
-    - /data1/fetal-heart-tracing/HDF5_Datasets/last-12-hours-causal-p50-ua-masked-2026-10-27/pre_training_dataset/train/healthy_no_bg_cs/shard_000.hdf5
-    - /data1/fetal-heart-tracing/HDF5_Datasets/last-12-hours-causal-p50-ua-masked-2026-10-27/pre_training_dataset/train/healthy_no_bg_cs/shard_001.hdf5
-    - /data1/fetal-heart-tracing/HDF5_Datasets/last-12-hours-causal-p50-ua-masked-2026-10-27/pre_training_dataset/train/healthy_no_bg_no_cs/shard_000.hdf5
-    - /data1/fetal-heart-tracing/HDF5_Datasets/last-12-hours-causal-p50-ua-masked-2026-10-27/pre_training_dataset/train/healthy_no_bg_no_cs/shard_001.hdf5
-    - /data1/fetal-heart-tracing/HDF5_Datasets/last-12-hours-causal-p50-ua-masked-2026-10-27/pre_training_dataset/train/healthy_no_bg_no_cs/shard_002.hdf5
-    - /data1/fetal-heart-tracing/HDF5_Datasets/last-12-hours-causal-p50-ua-masked-2026-10-27/pre_training_dataset/train/healthy_no_bg_no_cs/shard_003.hdf5
-    - /data1/fetal-heart-tracing/HDF5_Datasets/last-12-hours-causal-p50-ua-masked-2026-10-27/pre_training_dataset/train/healthy_no_bg_no_cs/shard_004.hdf5
-    - /data1/fetal-heart-tracing/HDF5_Datasets/last-12-hours-causal-p50-ua-masked-2026-10-27/pre_training_dataset/train/healthy_no_bg_no_cs/shard_005.hdf5
-    - /data1/fetal-heart-tracing/HDF5_Datasets/last-12-hours-causal-p50-ua-masked-2026-10-27/pre_training_dataset/train/healthy_no_bg_no_cs/shard_006.hdf5
-    - /data1/fetal-heart-tracing/HDF5_Datasets/last-12-hours-causal-p50-ua-masked-2026-10-27/pre_training_dataset/train/healthy_no_bg_no_cs/shard_007.hdf5
-    - /data1/fetal-heart-tracing/HDF5_Datasets/last-12-hours-causal-p50-ua-masked-2026-10-27/pre_training_dataset/train/healthy_no_bg_no_cs/shard_008.hdf5
-    - /data1/fetal-heart-tracing/HDF5_Datasets/last-12-hours-causal-p50-ua-masked-2026-10-27/pre_training_dataset/train/healthy_no_bg_no_cs/shard_009.hdf5
-    - /data1/fetal-heart-tracing/HDF5_Datasets/last-12-hours-causal-p50-ua-masked-2026-10-27/pre_training_dataset/train/healthy_no_bg_no_cs/shard_010.hdf5
-    - /data1/fetal-heart-tracing/HDF5_Datasets/last-12-hours-causal-p50-ua-masked-2026-10-27/pre_training_dataset/train/healthy_no_bg_no_cs/shard_011.hdf5
-    - /data1/fetal-heart-tracing/HDF5_Datasets/last-12-hours-causal-p50-ua-masked-2026-10-27/pre_training_dataset/train/healthy_no_bg_no_cs/shard_012.hdf5
+  - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/pre_training_dataset/train/healthy_bg_cs/shard_000.hdf5
+  - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/pre_training_dataset/train/healthy_bg_cs/shard_001.hdf5
+  - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/pre_training_dataset/train/healthy_bg_no_cs/shard_000.hdf5
+  - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/pre_training_dataset/train/healthy_bg_no_cs/shard_001.hdf5
+  - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/pre_training_dataset/train/healthy_bg_no_cs/shard_002.hdf5
+  - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/pre_training_dataset/train/healthy_no_bg_cs/shard_000.hdf5
+  - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/pre_training_dataset/train/healthy_no_bg_cs/shard_001.hdf5
+  - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/pre_training_dataset/train/healthy_no_bg_no_cs/shard_000.hdf5
+  - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/pre_training_dataset/train/healthy_no_bg_no_cs/shard_001.hdf5
+  - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/pre_training_dataset/train/healthy_no_bg_no_cs/shard_002.hdf5
+  - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/pre_training_dataset/train/healthy_no_bg_no_cs/shard_003.hdf5
+  - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/pre_training_dataset/train/healthy_no_bg_no_cs/shard_004.hdf5
+  - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/pre_training_dataset/train/healthy_no_bg_no_cs/shard_005.hdf5
+  - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/pre_training_dataset/train/healthy_no_bg_no_cs/shard_006.hdf5
+  - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/pre_training_dataset/train/healthy_no_bg_no_cs/shard_007.hdf5
+  - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/pre_training_dataset/train/healthy_no_bg_no_cs/shard_008.hdf5
+  - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/pre_training_dataset/train/healthy_no_bg_no_cs/shard_009.hdf5
+  - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/pre_training_dataset/train/healthy_no_bg_no_cs/shard_010.hdf5
+  - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/pre_training_dataset/train/healthy_no_bg_no_cs/shard_011.hdf5
+  - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/pre_training_dataset/train/healthy_no_bg_no_cs/shard_012.hdf5
   vae_test_datasets:
-  - /data1/fetal-heart-tracing/HDF5_Datasets/last-12-hours-causal-p50-ua-masked-2026-10-27/pre_training_dataset/test/healthy_bg_cs/shard_000.hdf5
-  - /data1/fetal-heart-tracing/HDF5_Datasets/last-12-hours-causal-p50-ua-masked-2026-10-27/pre_training_dataset/test/healthy_bg_no_cs/shard_000.hdf5
-  - /data1/fetal-heart-tracing/HDF5_Datasets/last-12-hours-causal-p50-ua-masked-2026-10-27/pre_training_dataset/test/healthy_no_bg_cs/shard_000.hdf5
-  - /data1/fetal-heart-tracing/HDF5_Datasets/last-12-hours-causal-p50-ua-masked-2026-10-27/pre_training_dataset/test/healthy_no_bg_no_cs/shard_000.hdf5
-  - /data1/fetal-heart-tracing/HDF5_Datasets/last-12-hours-causal-p50-ua-masked-2026-10-27/pre_training_dataset/test/healthy_no_bg_no_cs/shard_001.hdf5
+  - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/pre_training_dataset/test/healthy_bg_cs/shard_000.hdf5
+  - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/pre_training_dataset/test/healthy_bg_no_cs/shard_000.hdf5
+  - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/pre_training_dataset/test/healthy_no_bg_cs/shard_000.hdf5
+  - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/pre_training_dataset/test/healthy_no_bg_no_cs/shard_000.hdf5
+  - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/pre_training_dataset/test/healthy_no_bg_no_cs/shard_001.hdf5
 
   # Note the key is `stat_path` while the loader parameter is `stats_path`. A typo'd `stats_path:`
   # here yields None and silently disables normalization, so the entry point guards it explicitly.
@@ -1166,7 +1166,7 @@ dataset_config:
   # Computed by hdf5_dataset/calculate_dataset_stats.py over ALL 25 shards above at trim_minutes
   # 1.0; it records quality_version 4 and rho epsilon 0.1, and the loader refuses a statistics file
   # whose quality attributes differ from the shards'.
-  stat_path: /data1/fetal-heart-tracing/HDF5_Datasets/last-12-hours-causal-p50-ua-masked-2026-10-27/stats.hdf5
+  stat_path: /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/stats.hdf5
 
   dataloader_config:
     # 8 per rank: the prod box has 128 cores against 7 ranks (56 persistent workers), so the

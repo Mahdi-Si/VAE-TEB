@@ -12,7 +12,7 @@ general_config:
   lr_warmup_steps: 500
   epochs: 20
 model_config:
-  core_model_checkpoint: /data/deid/isilon/MS_model/q3_2026/lag_attn_transformer_cfs_new/2026-11-18--[12-40]-lag_attn_trf_cfs_revised/model_checkpoints/lag-attn-trf-cfs-epoch=369.ckpt
+  core_model_checkpoint: /data/deid/isilon/MS_model/q3_2026/lag_attn_transformer_cfs_new/2026-11-18--[12-40]-lag_attn_trf_cfs_revised/model_checkpoints/lag-attn-trf-cfs-epoch=398.ckpt
   VAE_model:
     source_path: lag_attn
     irf_readout: false

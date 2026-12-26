@@ -19,8 +19,8 @@ general_config:
   # Stable from-scratch Transformer peak LR (avoiding S8's 3e-3 gradient spikes), with 2000-step
   # warmup (~4.8 epochs at ~420 steps/epoch), 230 full epochs at peak after the 50-epoch beta ramp,
   # then x0.1 drops at epochs 280 (80-epoch polish) and 360 (40-epoch fine-settling).
-  lr: 4.0e-04
-  lr_milestone: [280, 360]
+  lr: 4.0e-05
+  lr_milestone: [80, 360]
   lr_warmup_steps: 2000
   epochs: 400
   # 128 x 7 GPUs x 5 grad-accum = 4,480 segments/update (matches default.yaml's effective batch
@@ -32,7 +32,7 @@ general_config:
 
 model_config:
   # Fresh from scratch: do not warm-start from the onset-weighted S8 checkpoint.
-  core_model_checkpoint: null
+  core_model_checkpoint: /data/deid/isilon/MS_model/q3_2026/lag_attn_transformer_cfs_new/2026-12-02--[18-31]-lag_attn_trf_cfs_s8_revised/model_checkpoints/lag-attn-trf-cfs-epoch=339.ckpt
 
   VAE_model:
     # --- Capacity & architecture (8.13 M total; 4.95 M / 60.9% in FHR target encoder) ----------

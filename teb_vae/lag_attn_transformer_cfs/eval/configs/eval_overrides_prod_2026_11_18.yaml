@@ -66,7 +66,7 @@ general_config:
     # under `eval_config` would be a dead key and the loader would quietly run at 128, which is
     # the exact configuration this bound exists to avoid. Results are batch-size-invariant — this
     # architecture's normalisers are RMSNorm and LayerNorm, no BatchNorm — so this costs only time.
-    test: 32
+    test: 128
 
 dataset_config:
   # REPOINT THESE, exactly as in default.yaml and for the same reason: the placeholder paths do
@@ -83,11 +83,30 @@ dataset_config:
   # report a causal model on coefficients containing their own future. Preflight refuses on both
   # the attribute and the widths.
   vae_test_datasets:
-    - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/pre_training_dataset/test/healthy_bg_cs/shard_000.hdf5
-    - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/pre_training_dataset/test/healthy_bg_no_cs/shard_000.hdf5
-    - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/pre_training_dataset/test/healthy_no_bg_cs/shard_000.hdf5
-    - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/pre_training_dataset/test/healthy_no_bg_no_cs/shard_000.hdf5
-    - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/pre_training_dataset/test/healthy_no_bg_no_cs/shard_001.hdf5
+    - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/k_fold_cross_validation_dataset/fold_1/train/acidosis_cs.hdf5
+    - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/k_fold_cross_validation_dataset/fold_1/train/acidosis_no_cs.hdf5
+    - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/k_fold_cross_validation_dataset/fold_1/train/hie_cs.hdf5
+    - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/k_fold_cross_validation_dataset/fold_1/train/hie_no_cs.hdf5
+    - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/k_fold_cross_validation_dataset/fold_1/test/acidosis_cs.hdf5
+    - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/k_fold_cross_validation_dataset/fold_1/test/acidosis_no_cs.hdf5
+#    - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/k_fold_cross_validation_dataset/fold_1/test/healthy_bg_cs.hdf5
+#    - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/k_fold_cross_validation_dataset/fold_1/test/healthy_bg_no_cs.hdf5
+#    - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/k_fold_cross_validation_dataset/fold_1/test/healthy_no_bg_cs.hdf5
+    - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/k_fold_cross_validation_dataset/fold_1/test/healthy_no_bg_no_cs.hdf5
+    - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/k_fold_cross_validation_dataset/fold_1/test/hie_cs.hdf5
+    - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/k_fold_cross_validation_dataset/fold_1/test/hie_no_cs.hdf5
+    - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/k_fold_cross_validation_dataset/fold_1/val/acidosis_cs.hdf5
+    - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/k_fold_cross_validation_dataset/fold_1/val/acidosis_no_cs.hdf5
+    - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/k_fold_cross_validation_dataset/fold_1/val/hie_cs.hdf5
+    - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/k_fold_cross_validation_dataset/fold_1/val/hie_no_cs.hdf5
+#    - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/k_fold_cross_validation_dataset/fold_1/val/healthy_bg_cs.hdf5
+#    - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/k_fold_cross_validation_dataset/fold_1/val/healthy_bg_no_cs.hdf5
+#    - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/k_fold_cross_validation_dataset/fold_1/val/healthy_no_bg_cs.hdf5
+#    - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/k_fold_cross_validation_dataset/fold_1/val/healthy_no_bg_no_cs.hdf5
+#    - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/k_fold_cross_validation_dataset/fold_1/train/healthy_bg_cs.hdf5
+#    - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/k_fold_cross_validation_dataset/fold_1/train/healthy_bg_no_cs.hdf5
+#    - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/k_fold_cross_validation_dataset/fold_1/train/healthy_no_bg_cs.hdf5
+#    - /data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18/k_fold_cross_validation_dataset/fold_1/train/healthy_no_bg_no_cs.hdf5
   # `stat_path` is NOT OVERRIDDEN, deliberately, exactly as in the raw cells' delta. The
   # evaluation normalises with the statistics file the checkpoint was trained with, inherited from
   # its own resolved config, because the normalisation constants are part of the fitted model. A
