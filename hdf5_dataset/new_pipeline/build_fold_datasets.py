@@ -949,12 +949,12 @@ def _summary_table(members: pd.DataFrame, pretraining: pd.DataFrame) -> pd.DataF
     return table.fillna(0).astype(int).sort_index()
 
 
-def _check_output_dir(out: Path, fold_digest: str) -> None:
+def _check_output_dir(out: Path, fold_digest: str, overlap: float) -> None:
     """Refuse a non-empty output directory that this build did not start.
 
     Raises:
         FileExistsError: If the directory holds files but no manifest of this build, or a
-            manifest of a different fold folder.
+            manifest of a different fold folder or window overlap.
     """
     if not out.exists() or not any(out.iterdir()):
         return
@@ -968,6 +968,9 @@ def _check_output_dir(out: Path, fold_digest: str) -> None:
     if previous.get("fold_partitions_sha256") != fold_digest:
         raise FileExistsError(f"{out} holds a build of a different fold folder. Choose a NEW "
                               f"output_base_path.")
+    if previous.get("overlap_percentage", overlap) != overlap:      # manifests before 2026-12-27 lack it
+        raise FileExistsError(f"{out} holds a build with window overlap {previous['overlap_percentage']}, "
+                              f"not {overlap}. Choose a NEW output_base_path.")
 
 
 # =============================================================================
@@ -1045,7 +1048,7 @@ def main(fold_dir: Optional[str] = None, screening_csv_path: Optional[str] = Non
 
     out = Path(output_base_path)
     fold_digest = _sha256(Path(fold_dir) / "fold_partitions.csv")
-    _check_output_dir(out, fold_digest)
+    _check_output_dir(out, fold_digest, cnp.OVERLAP_PERCENTAGE)
     out.mkdir(parents=True, exist_ok=True)
 
     partitions, assignment, run_config = load_fold_folder(fold_dir)
@@ -1080,6 +1083,7 @@ def main(fold_dir: Optional[str] = None, screening_csv_path: Optional[str] = Non
                 "quality_version": quality_version, "quality_valid_boxes": quality_valid_boxes}
     manifest = {
         "fold_dir": str(fold_dir), "fold_partitions_sha256": fold_digest,
+        "overlap_percentage": cnp.OVERLAP_PERCENTAGE,
         "fold_run_config": run_config, "screening_csv_path": str(screening_csv_path),
         "screening_csv_sha256": _sha256(Path(screening_csv_path)), "steps": steps,
         "devices": list(devices or []), "settings": settings,
@@ -1294,8 +1298,9 @@ RUN_ARGS: Dict[str, Any] = {
     "tlo_csv_path": r"/data/deid/datafabric/fetal-heart-tracing/processing/labor_onset/labor_onset_by_dataset.csv",
 
     # str -- a NEW directory for the whole build. Required. A rerun into the same directory
-    #        with the same fold folder skips every finished file, WITHOUT checking the window
-    #        overlap (OVERLAP_PERCENTAGE in create_new_pipeline.py): new overlap, new directory.
+    #        with the same fold folder skips every finished file. A new window overlap
+    #        (OVERLAP_PERCENTAGE in create_new_pipeline.py) needs a new directory; the build refuses
+    #        otherwise, unless the directory was started before 2026-12-27.
     "output_base_path": r"/data1/fetal-heart-tracing/HDF5_Datasets/2026-12-26-overlap50",
 
     # ============================= The variant to build =============================
@@ -1324,7 +1329,8 @@ RUN_ARGS: Dict[str, Any] = {
 
     # ================================ What to build ================================
     # list[str] | None -- any of "pretraining", "kfold".  (None -> both)
-    "steps": None,
+    #        Fine-tuning needs only "kfold"; it keeps the pretraining statistics of 2026-11-18.
+    "steps": ["kfold"],
 
     # list[str] | None -- one transform process per entry, e.g. ["cuda:0", "cuda:1", "cuda:2"].
     #        A device may repeat, which runs two processes on it.
