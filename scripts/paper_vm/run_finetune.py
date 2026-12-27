@@ -236,22 +236,21 @@ RUN_ARGS = dict(
     ckpt=f"{_DATA}/output_results/lag-attn-trf-cfs-epoch=277.ckpt",
     stats=f"{_DATA}/2026-11-18/stats.hdf5",                       # keep these for ANY fine-tuning dataset
     pretrain_guids=f"{_DATA}/2026-11-18/pretraining_guids.csv",   # val/test must not hold any of these
-    # When the 50 % overlap build is ready, change: kfold_root to its folder, window_step_s=660,
-    # a new out, and (1.8x more updates per epoch) lr_decay_epochs=[2, 4], max_epochs=6, patience=4.
+    # When the 50 % overlap build is ready, change kfold_root to its folder, window_step_s=660 and out.
     kfold_root=f"{_DATA}/2026-11-18/k_fold_cross_validation_dataset",
     window_step_s=1200,            # window spacing of that build; the script stops if the files differ
     fold=1,
-    out=f"{_DATA}/output_results/out_finetune_adverse37",
+    out=f"{_DATA}/output_results/out_finetune_long30",
     # ---- training ----
-    # Without healthy_no_bg_no_cs (58 % of the segments, and most of pretraining) the adverse share goes from
-    # 15 % to 37 %. The comparison below still covers all eight subgroups.
+    # Overnight run: the first run (all subgroups, 2e-5) with 20 epochs at the full rate instead of 5, so only the
+    # length differs. Leaving out healthy_no_bg_no_cs (37 % adverse segments, not 15 %) did not help HIE or acidosis.
     train_subgroups=["acidosis_cs", "acidosis_no_cs", "hie_cs", "hie_no_cs",
-                     "healthy_bg_cs", "healthy_bg_no_cs", "healthy_no_bg_cs"],
-    lr=1e-5,                       # the first run was flat at 2e-5 and gained only after the decay
+                     "healthy_bg_cs", "healthy_bg_no_cs", "healthy_no_bg_cs", "healthy_no_bg_no_cs"],
+    lr=2e-5,
     lr_warmup_steps=50,            # updates
-    lr_decay_epochs=[3, 5],        # x0.1 at each: 1e-5, then 1e-6, then 1e-7
-    max_epochs=7,
-    patience=5,                    # longer than the first phase, so a flat start cannot stop the run before the decay
+    lr_decay_epochs=[20, 26],      # x0.1 at each: 2e-5, then 2e-6, then 2e-7
+    max_epochs=30,
+    patience=22,                   # longer than the first phase, so a flat start cannot stop the run before the decay
     effective_batch=448,           # segments per update over all GPUs; accumulation is derived from it
     batch_per_gpu=64,
     gpus=[1, 2, 3, 4, 5, 6, 7],    # None: the pretraining GPUs that exist on this machine, else GPU 0
