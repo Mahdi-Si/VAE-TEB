@@ -1294,8 +1294,9 @@ RUN_ARGS: Dict[str, Any] = {
     "tlo_csv_path": r"/data/deid/datafabric/fetal-heart-tracing/processing/labor_onset/labor_onset_by_dataset.csv",
 
     # str -- a NEW directory for the whole build. Required. A rerun into the same directory
-    #        with the same fold folder skips every finished file.
-    "output_base_path": r"/data1/fetal-heart-tracing/HDF5_Datasets/last-12-hours-causal-p50-ua-masked-2026-10-27",
+    #        with the same fold folder skips every finished file, WITHOUT checking the window
+    #        overlap (OVERLAP_PERCENTAGE in create_new_pipeline.py): new overlap, new directory.
+    "output_base_path": r"/data1/fetal-heart-tracing/HDF5_Datasets/2026-12-26-overlap50",
 
     # ============================= The variant to build =============================
     # Same values and meanings as RUN_ARGS in create_new_pipeline.py.

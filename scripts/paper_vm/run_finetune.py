@@ -9,11 +9,13 @@ arm did worse. What protects the weights instead: a short warm-up, a learning ra
 and a 50/50 weight average of the original and the fine-tuned model as a second candidate.
 
 Steps (a finished step is skipped, so pressing Run again resumes; use a new ``out`` for new settings):
-  1. check the paths, count recordings per class, refuse a recording shared between train, val and test;
-  2. fine-tune on fold_<k>/train, keep the epoch with the best loss on fold_<k>/val
+  1. check the paths and the window spacing, count recordings per class, refuse a recording shared between train,
+     val and test, or a val/test recording the checkpoint was pretrained on;
+  2. fine-tune on the ``train_subgroups`` of fold_<k>/train, keep the epoch with the best loss on the same
+     subgroups of fold_<k>/val
      (``adverse_finetune.run_finetune``) -> ``out``/core/core_model.ckpt. The original file is only read;
   3. average original and fine-tuned weights -> ``out``/core_avg50/core_model.ckpt;
-  4. score original, fine-tuned and averaged on ``score_splits``, on the same windows with the same noise
+  4. score original, fine-tuned and averaged on every subgroup of ``score_splits``, on the same windows with the same noise
      -> ``out``/scores/*.csv and ``out``/scores/summary_<split>.csv;
   5. pack ``out``/send_to_claude.tar (no weights, no signals).
 
@@ -44,25 +46,37 @@ COLS = ["base", "full", "gap", "wrong", "specific"]
 
 
 def check_inputs(a) -> pd.DataFrame:
-    """Fail before any GPU work: missing paths, or a recording in two splits. Returns the counts."""
-    need = [a["ckpt"], os.path.join(os.path.dirname(a["ckpt"]), "resolved_config.yaml"), a["stats"]]
+    """Fail before any GPU work: missing files, wrong window spacing, or leaked recordings. Returns the counts."""
+    need = [a["ckpt"], os.path.join(os.path.dirname(a["ckpt"]), "resolved_config.yaml"), a["stats"], a["pretrain_guids"]]
     missing = [p for p in need if not os.path.isfile(p)]
     if missing:
         raise SystemExit(f"not found: {missing}")
-    guids, rows = {}, []
+    guids, rows, steps = {}, [], []
     for split in ("train", "val", "test"):
         files = sorted(glob.glob(f"{a['kfold_root']}/fold_{a['fold']}/{split}/*.hdf5"))
         if not files and split != "test":
             raise SystemExit(f"no shards in {a['kfold_root']}/fold_{a['fold']}/{split}")
+        lacking = set(a["train_subgroups"]) - {os.path.basename(p)[:-5] for p in files}
+        if lacking and files:
+            raise SystemExit(f"{split} has no file for {sorted(lacking)}; is the dataset build finished?")
         guids[split] = set()
         for p in files:
             with h5py.File(p, "r") as h:
-                g = h["guid"].asstr()[:]
+                g, e = h["guid"].asstr()[:], h["epoch"][:]
+            o = np.lexsort((e, g))
+            steps.append(np.diff(e[o])[g[o][1:] == g[o][:-1]])
             guids[split] |= set(g)
             rows.append(dict(split=split, subgroup=os.path.basename(p)[:-5], recordings=len(set(g)), segments=len(g)))
     for s, t in (("train", "val"), ("train", "test"), ("val", "test")):
         if guids[s] & guids[t]:
             raise SystemExit(f"{len(guids[s] & guids[t])} recordings are in both {s} and {t}")
+    seen = set(pd.read_csv(a["pretrain_guids"], dtype=str)["guid"]) & (guids["val"] | guids["test"])
+    if seen:
+        raise SystemExit(f"{len(seen)} val/test recordings were in the pretraining set: not the folds of that build")
+    step, n = np.unique(np.concatenate(steps), return_counts=True)
+    print(f"most common window spacing: {step[n.argmax()]:g} s", flush=True)
+    if step[n.argmax()] != a["window_step_s"]:
+        raise SystemExit(f"expected {a['window_step_s']} s: wrong dataset folder?")
     df = pd.DataFrame(rows)
     df.to_csv(f"{a['out']}/counts.csv", index=False)
     df["class"] = df.subgroup.str.split("_").str[0]
@@ -91,7 +105,7 @@ def finetune(a) -> str:
     with open(path, "w") as f:
         yaml.safe_dump(delta, f, sort_keys=False)
     driver(steps=["finetune"], pretrained_checkpoint=a["ckpt"], kfold_root=a["kfold_root"], fold=a["fold"],
-           output_dir=a["out"], lr=a["lr"], lr_warmup_steps=a["lr_warmup_steps"], patience=a["patience"],
+           subgroups=a["train_subgroups"], output_dir=a["out"], lr=a["lr"], lr_warmup_steps=a["lr_warmup_steps"], patience=a["patience"],
            max_epochs=a["max_epochs"], cuda_devices=gpus, finetune_overrides=path)
     return f"{a['out']}/core/core_model.ckpt"
 
@@ -216,23 +230,31 @@ def main(a) -> None:
     print(f"\nDONE. Send {pack} ({os.path.getsize(pack) / 1e6:.1f} MB)\nFine-tuned: {tuned}\nAveraged:   {models['avg50']}")
 
 
-_BUILD = "/data1/fetal-heart-tracing/HDF5_Datasets/2026-11-18"
+_DATA = "/data1/fetal-heart-tracing/HDF5_Datasets"
 RUN_ARGS = dict(
-    # The checkpoint of run_vm.py (epoch 221) and the statistics it was trained with. Both are only read.
-    ckpt="/data/deid/isilon/MS_model/q3_2026/lag_attn_transformer_cfs_new/2026-12-08--[21-17]-lag_attn_trf_cfs_s8_revised/model_checkpoints/lag-attn-trf-cfs-epoch=221 - Copy.ckpt",
-    stats=f"{_BUILD}/stats.hdf5",
-    kfold_root=f"{_BUILD}/k_fold_cross_validation_dataset",
+    # The checkpoint of the first fine-tuning run (epoch 277) and what it was pretrained with. All only read.
+    ckpt=f"{_DATA}/output_results/lag-attn-trf-cfs-epoch=277.ckpt",
+    stats=f"{_DATA}/2026-11-18/stats.hdf5",                       # keep these for ANY fine-tuning dataset
+    pretrain_guids=f"{_DATA}/2026-11-18/pretraining_guids.csv",   # val/test must not hold any of these
+    # When the 50 % overlap build is ready, change: kfold_root to its folder, window_step_s=660,
+    # a new out, and (1.8x more updates per epoch) lr_decay_epochs=[2, 4], max_epochs=6, patience=4.
+    kfold_root=f"{_DATA}/2026-11-18/k_fold_cross_validation_dataset",
+    window_step_s=1200,            # window spacing of that build; the script stops if the files differ
     fold=1,
-    out="tmp/finetune_fold1_ckpt221",
+    out=f"{_DATA}/output_results/out_finetune_adverse37",
     # ---- training ----
-    lr=2e-5,                       # 5x the rate pretraining ended at (4e-6), half its peak (4e-5)
+    # Without healthy_no_bg_no_cs (58 % of the segments, and most of pretraining) the adverse share goes from
+    # 15 % to 37 %. The comparison below still covers all eight subgroups.
+    train_subgroups=["acidosis_cs", "acidosis_no_cs", "hie_cs", "hie_no_cs",
+                     "healthy_bg_cs", "healthy_bg_no_cs", "healthy_no_bg_cs"],
+    lr=1e-5,                       # the first run was flat at 2e-5 and gained only after the decay
     lr_warmup_steps=50,            # updates
-    lr_decay_epochs=[5, 8],        # x0.1 at each: 2e-5, then 2e-6, then 2e-7. The pilot only gained after the decay
-    max_epochs=10,
-    patience=6,                    # longer than the first phase, so a flat start cannot stop the run before the decay
+    lr_decay_epochs=[3, 5],        # x0.1 at each: 1e-5, then 1e-6, then 1e-7
+    max_epochs=7,
+    patience=5,                    # longer than the first phase, so a flat start cannot stop the run before the decay
     effective_batch=448,           # segments per update over all GPUs; accumulation is derived from it
     batch_per_gpu=64,
-    gpus=None,                     # None: the pretraining GPUs that exist on this machine, else GPU 0; or e.g. [0, 1]
+    gpus=[1, 2, 3, 4, 5, 6, 7],    # None: the pretraining GPUs that exist on this machine, else GPU 0
     workers=8,                     # loader processes per GPU
     # ---- comparison ----
     score_splits=["val"],          # later: ["val", "test"], then press Run again; only the missing scores are computed
