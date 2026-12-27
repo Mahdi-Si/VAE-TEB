@@ -33,7 +33,7 @@ The main settings in `RUN_ARGS`:
 | `analysis_horizons` | `[12, 6, 4]` | One population dump (GPU) and five analyses (CPU, minutes) per checkpoint and horizon. |
 | `balance_healthy` | True | False keeps every healthy recording. |
 | `build_only` | False | True stops after the dataset build. |
-| `lag_batch` | 64 | Batch size of the lag analysis. |
+| `lag_batch` | 128 | Batch size of the lag analysis. A partial lag run resumes only with the same value. |
 | `eval_batch` | 128 | Batch size of the main eval. |
 | `oracle_cap` | 16384 | Segments cached for the sufficiency probe, about 0.25 MB of host RAM each. |
 | `run_analyses` | True | Decel screen, per-horizon dumps, the five analyses and the summary table. |
